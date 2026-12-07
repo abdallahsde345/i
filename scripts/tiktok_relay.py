@@ -4,8 +4,7 @@
 TikTok LIVE  ->  RTMP restream  (crop المتحدث الرئيسي + 4K60 + لوجو)  على GitHub Actions
 ===========================================================================================
 
-المعمارية (مهمة لفهم ليه البث ما بيقعش):
-
+المعمارية:
   [Streamlink / yt-dlp]──►[Stage A: ffmpeg]──raw 720p60 + raw audio──►[Python jitter-buffer + clock]
         (بيتعاد تشغيله تلقائي)   decode + CROP + scale                      │  (بيدق 60 مرة/ثانية
                                                                            │   ويكرر آخر فريم + صمت
@@ -13,12 +12,6 @@ TikTok LIVE  ->  RTMP restream  (crop المتحدث الرئيسي + 4K60 + ل�
                                                                            ▼
                                                               [Stage B: ffmpeg واحد طويل العمر]
                                                               scale 4K + logo + libx264 + AAC ──► RTMP
-
-  * Stage B مابيشوفش أي انقطاع: بيستقبل فريمات من Python بشكل متواصل مهما حصل للمصدر.
-  * لو المصدر وقع/هنج/خلص: Stage A بيتقفل ويتعاد فتحه، والـ RTMP يفضل شغال (فريم ثابت + صمت).
-  * لو الـ RTMP نفسه وقع: Stage B بس هو اللي بيتعاد تشغيله (والمصدر يكمل).
-
-الأوضاع:  --mode stream | preview | benchmark   (شوف README في آخر الرد)
 """
 import argparse
 import collections
@@ -54,9 +47,6 @@ PROFILES = {
 }
 
 # ───── قيم الـ CROP الافتراضية (معادلات ffmpeg نسبة لأبعاد فريم المصدر iw / ih) ─────
-# مأخوذة من الصورة: منطقة المتحدث = العرض كله تقريباً، نسبة 16:9، وبتبدأ من أعلى الفريم،
-# وصف الجيست بيبدأ بعدها مباشرة. بنقص 0.5% من كل جنب + نخلي الارتفاع أقل من الحد الفاصل
-# عشان صف الجيست يختفي 100%.
 DEFAULT_CROP = {
     "x": "trunc(iw*0.005/2)*2",
     "y": "0",
@@ -180,7 +170,7 @@ def parse_args():
     ap.add_argument("--profile", default=env("PROFILE", "4k60"), choices=list(PROFILES))
     ap.add_argument("--bitrate-k", type=int, default=int(env("VIDEO_BITRATE_K", "0") or 0))
     ap.add_argument("--crop", default=env("CROP"), help="x:y:w:h  (بكسل أو معادلات ffmpeg)")
-    ap.add_argument("--logo", default=env("LOGO_PATH", ""))
+    ap.add_argument("--logo", default=env("LOGO_PATH", "assets/logo.png"))
     ap.add_argument("--logo-pct", type=float, default=float(env("LOGO_WIDTH_PCT", "12")),
                     help="عرض اللوجو كنسبة % من عرض الفيديو الخارج")
     ap.add_argument("--logo-margin-pct", type=float, default=float(env("LOGO_MARGIN_PCT", "1.5")))
@@ -234,7 +224,7 @@ def parse_args():
         u = a.tiktok_username.strip().split("?")[0].rstrip("/")
         if u.lower().endswith("/live"):
             u = u[:-5]
-        u = u.split("@")[-1].split("/")[-1]            # يقبل: user | @user | رابط كامل
+        u = u.split("@")[-1].split("/")[-1]
         a.tiktok_url = f"https://www.tiktok.com/@{u}/live"
 
     key = a.stream_key
@@ -248,7 +238,7 @@ def parse_args():
 def prepare_logo(cfg):
     """يجهز اللوجو بالحجم النهائي مرة واحدة (أخف على المعالج من تصغيره 60 مرة/ثانية)."""
     if not cfg.logo:
-        return None                      # بدون لوجو (الوضع الافتراضي)
+        return None
     if not os.path.isfile(cfg.logo):
         log("logo", f"الملف {cfg.logo} مش موجود — هكمل بدون لوجو")
         return None
@@ -326,7 +316,7 @@ class Pusher(threading.Thread):
                 return False
             self.write_started = time.monotonic()
             try:
-                write_all(self.afd, audio)      # الصوت الأول (صغير) عشان فريم الفيديو الكبير ما يأخرهوش
+                write_all(self.afd, audio)
                 write_all(self.vfd, frame)
                 return True
             except OSError:
@@ -340,7 +330,7 @@ class Pusher(threading.Thread):
             t0 = time.monotonic()
             try:
                 self._once()
-            except Exception as e:  # noqa
+            except Exception as e:
                 log("push", f"خطأ: {e!r}")
             up = time.monotonic() - t0
             if self.stop_evt.is_set():
@@ -358,8 +348,6 @@ class Pusher(threading.Thread):
         ar, aw = os.pipe()
         bigger_pipe(vw)
         bigger_pipe(aw)
-        # مهم: -probesize 32 / -analyzeduration 0 — الإدخالات raw معروفة المواصفات، ولو سيبنا ffmpeg
-        # يعمل probe (5MB افتراضي) على الصوت الـ raw هيستنى ~28 ثانية بيانات realtime وده بيعمل deadlock.
         vin = ["-probesize", "32", "-analyzeduration", "0",
                "-f", "rawvideo", "-pix_fmt", "yuv420p", "-video_size", f"{cfg.iw}x{cfg.ih}",
                "-framerate", str(FPS), "-i", f"pipe:{vr}"]
@@ -398,7 +386,7 @@ class Pusher(threading.Thread):
             self.stop_evt.wait(0.5)
         rc = proc.poll()
         kill_proc(proc)
-        with self.wlock:          # الكاتب اتفك لأن العملية اتقتلت (EPIPE) فالـ lock هيتحرر
+        with self.wlock:
             close_fd(vw)
             close_fd(aw)
             self.vfd = self.afd = None
@@ -447,7 +435,7 @@ class Hub:
         with self.lock:
             if self.buffering and len(self.v) >= self.prebuf:
                 self.buffering = False
-                keep = len(self.v) * AUDIO_TICK_BYTES      # مزامنة الصوت مع رصيد الفيديو
+                keep = len(self.v) * AUDIO_TICK_BYTES
                 if len(self.a) > keep:
                     cut = len(self.a) - keep
                     del self.a[:cut - cut % 4]
@@ -455,7 +443,7 @@ class Hub:
                 if self.v:
                     self.last = self.v.popleft()
                 else:
-                    self.buffering = True                 # المصدر وقف → فريم ثابت + صمت لحد ما يرجع
+                    self.buffering = True
                     self.underruns += 1
             if not self.buffering and len(self.a) >= AUDIO_TICK_BYTES:
                 audio = bytes(self.a[:AUDIO_TICK_BYTES])
@@ -493,13 +481,15 @@ def read_audio(fd, hub):
 
 
 # ───────────────────────────── Stage A: مصدر TikTok ─────────────────────────────
-def resolve_ytdlp(url):
-    r = subprocess.run([sys.executable, "-m", "yt_dlp", "-g", "-f", "best", "--no-warnings", url],
-                       capture_output=True, text=True, timeout=60)
-    urls = [l.strip() for l in r.stdout.splitlines() if l.strip().startswith("http")]
-    if not urls:
-        raise RuntimeError(f"yt-dlp ملقاش رابط: {r.stderr.strip()[-300:]}")
-    return urls[:2]
+def resolve_ytdlp_cmd(cfg):
+    """يشغل yt-dlp كـ pipe مباشر مع تفضيل H.264 (avc) لتفادي مشاكل الكودك وروابط m3u8 المؤقتة."""
+    return [
+        sys.executable, "-m", "yt_dlp",
+        "--no-warnings", "--no-part",
+        "-f", "b[vcodec^=avc]/best[vcodec^=avc]/b/best",
+        "-o", "-",
+        cfg.tiktok_url,
+    ]
 
 
 def source_filtergraph(cfg, a_idx):
@@ -517,6 +507,8 @@ class SourceFeeder(threading.Thread):
         self.cfg, self.hub, self.stop_evt = cfg, hub, stop
         self.state = "starting"
         self.attempts = 0
+        self.skip_origin = False
+        self._fast_retry = False
 
     def pick_mode(self, fails):
         if self.cfg.test_source:
@@ -531,17 +523,21 @@ class SourceFeeder(threading.Thread):
             mode = self.pick_mode(fails)
             self.attempts += 1
             self.state = f"connecting({mode})"
+            self._fast_retry = False
             t0 = time.monotonic()
             got = 0
             try:
                 got = self.run_once(mode)
-            except Exception as e:  # noqa
+            except Exception as e:
                 log("source", f"خطأ: {e!r}")
             lived = time.monotonic() - t0
             self.state = "reconnecting"
-            fails = 0 if (got > 0 and lived > 20) else fails + 1
-            delay = 1.0 if fails == 0 else min(1.0 + fails, 8.0)
-            log("source", f"المصدر وقف ({mode}) بعد {lived:.0f}s وفريمات={got} → إعادة اتصال بعد {delay:.0f}s")
+            if self._fast_retry:
+                delay = 0.5
+            else:
+                fails = 0 if (got > 0 and lived > 20) else fails + 1
+                delay = 1.0 if fails == 0 else min(1.0 + fails, 8.0)
+            log("source", f"المصدر وقف ({mode}) بعد {lived:.0f}s وفريمات={got} → إعادة اتصال بعد {delay:.1f}s")
             if self.stop_evt.wait(delay):
                 break
 
@@ -551,36 +547,44 @@ class SourceFeeder(threading.Thread):
         ar, aw = os.pipe()
         bigger_pipe(vr)
         bigger_pipe(ar)
-        sl = ff = None
+        pull_proc = ff = None
         threads = []
+        unsupported_codec = threading.Event()
         try:
             pre = []
             stdin = subprocess.DEVNULL
-            a_idx = 0
             if mode == "test":
                 pre = ["-re", "-stream_loop", "-1", "-i", cfg.test_source]
             elif mode == "streamlink":
+                if self.skip_origin:
+                    qualities = "1080p60,1080p,720p60,720p,hd,sd,540p,480p,best,worst"
+                else:
+                    qualities = "1080p60,1080p,720p60,720p,hd,sd,best"
                 sl_cmd = [STREAMLINK, "--stdout", "--loglevel", "warning",
                           "--stream-timeout", "20", "--http-timeout", "20",
                           "--retry-open", "1", "--ringbuffer-size", "64M"]
+                if self.skip_origin:
+                    sl_cmd += ["--stream-sorting-excludes", "origin"]
                 if cfg.streamlink_args:
                     sl_cmd += shlex.split(cfg.streamlink_args)
-                sl_cmd += [cfg.tiktok_url, "best"]
-                sl = subprocess.Popen(sl_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                      start_new_session=True)
-                threads.append(pump_lines(sl.stderr, "streamlink"))
+                sl_cmd += [cfg.tiktok_url, qualities]
+                pull_proc = subprocess.Popen(sl_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                             start_new_session=True)
+                threads.append(pump_lines(pull_proc.stderr, "streamlink"))
                 pre = ["-i", "pipe:0"]
-                stdin = sl.stdout
+                stdin = pull_proc.stdout
             else:  # ytdlp
-                urls = resolve_ytdlp(cfg.tiktok_url)
-                for u in urls:
-                    pre += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
-                            "-rw_timeout", "20000000", "-i", u]
-                a_idx = len(urls) - 1
+                yt_cmd = resolve_ytdlp_cmd(cfg)
+                pull_proc = subprocess.Popen(yt_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                             start_new_session=True)
+                threads.append(pump_lines(pull_proc.stderr, "yt-dlp"))
+                pre = ["-i", "pipe:0"]
+                stdin = pull_proc.stdout
+
             cmd = [FFMPEG, "-hide_banner", "-loglevel", "warning", "-nostdin",
                    "-fflags", "+genpts+discardcorrupt",
                    "-analyzeduration", "5000000", "-probesize", "5000000"] + pre
-            cmd += ["-filter_complex", source_filtergraph(cfg, a_idx),
+            cmd += ["-filter_complex", source_filtergraph(cfg, 0),
                     "-map", "[v]", "-c:v", "rawvideo", "-pix_fmt", "yuv420p",
                     "-flush_packets", "1", "-f", "rawvideo", f"pipe:{vw}",
                     "-map", "[a]", "-c:a", "pcm_s16le", "-ar", str(AUDIO_RATE), "-ac", "2",
@@ -588,17 +592,33 @@ class SourceFeeder(threading.Thread):
             ff = subprocess.Popen(cmd, stdin=stdin, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                                   pass_fds=(vw, aw), start_new_session=True)
         except Exception:
-            kill_proc(sl)
+            kill_proc(pull_proc)
             close_fd(vr)
             close_fd(ar)
             raise
         finally:
             close_fd(vw)
             close_fd(aw)
-            if sl is not None and sl.stdout is not None:
-                sl.stdout.close()
+            if pull_proc is not None and pull_proc.stdout is not None:
+                pull_proc.stdout.close()
 
-        threads.append(pump_lines(ff.stderr, "src-ffmpeg"))
+        def pump_ff_err():
+            window, count = int(time.time()), 0
+            try:
+                for raw in iter(ff.stderr.readline, b""):
+                    line = raw.decode("utf-8", "replace").rstrip()
+                    if "Video codec (c) is not implemented" in line:
+                        unsupported_codec.set()
+                    now = int(time.time())
+                    if now != window:
+                        window, count = now, 0
+                    count += 1
+                    if count <= 15 and line:
+                        log("src-ffmpeg", line)
+            except Exception:
+                pass
+        threading.Thread(target=pump_ff_err, daemon=True).start()
+
         tv = threading.Thread(target=read_video, args=(vr, cfg.vsize, hub), daemon=True)
         ta = threading.Thread(target=read_audio, args=(ar, hub), daemon=True)
         tv.start()
@@ -625,12 +645,17 @@ class SourceFeeder(threading.Thread):
                     break
             self.stop_evt.wait(0.5)
 
+        if unsupported_codec.is_set() and not self.skip_origin:
+            self.skip_origin = True
+            self._fast_retry = True
+            log("source", "⚠ بث origin بصيغة HEVC غير مدعومة — التبديل تلقائياً لجودات H.264 (hd/sd)")
+
         kill_proc(ff)
-        kill_proc(sl)
+        kill_proc(pull_proc)
         tv.join(5)
         ta.join(5)
-        if sl is not None and sl.returncode not in (None, 0, -9):
-            log("source", f"streamlink خرج بكود {sl.returncode}")
+        if pull_proc is not None and pull_proc.returncode not in (None, 0, -9):
+            log("source", f"{mode} خرج بكود {pull_proc.returncode}")
         log("source", f"انتهت الجلسة: {reason}")
         return hub.frames_in - frames0
 
@@ -693,7 +718,7 @@ def run_stream(cfg):
         push.write_tick(frame, audio)
         next_t += tick
         lag = time.monotonic() - next_t
-        if lag > 0.5:                      # اتأخرنا (الوجهة/المعالج) → نعيد الضبط بدل ما نتراكم
+        if lag > 0.5:
             n = int(lag / tick)
             skipped += n
             next_t += n * tick
@@ -745,6 +770,32 @@ def run_benchmark(cfg):
             f.write(f"### Benchmark `{cfg.profile}`\n\nمتوسط speed: **{med:.2f}x** (min {tail[0]:.2f}x)\n")
 
 
+def _grab_preview_once(cfg, fg, outs, skip_origin=False):
+    base = [FFMPEG, "-y", "-hide_banner", "-loglevel", "warning", "-nostdin"]
+    qualities = "1080p60,1080p,720p60,720p,hd,sd,540p,480p,best,worst" if skip_origin else "1080p60,1080p,720p60,720p,hd,sd,best"
+    sl_cmd = [STREAMLINK, "--stdout", "--loglevel", "warning", "--stream-timeout", "20",
+              "--http-timeout", "20", "--retry-open", "2"]
+    if skip_origin:
+        sl_cmd += ["--stream-sorting-excludes", "origin"]
+    if cfg.streamlink_args:
+        sl_cmd += shlex.split(cfg.streamlink_args)
+    sl_cmd += [cfg.tiktok_url, qualities]
+    sl = subprocess.Popen(sl_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    cmd = base + ["-ss", "2", "-i", "pipe:0", "-filter_complex", fg] + outs
+    ff = subprocess.Popen(cmd, stdin=sl.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          start_new_session=True)
+    sl.stdout.close()
+    try:
+        _, e = ff.communicate(timeout=120)
+        err = e.decode("utf-8", "replace")
+    except subprocess.TimeoutExpired:
+        kill_proc(ff)
+        err = "timeout"
+    kill_proc(sl)
+    sl_err = sl.stderr.read().decode("utf-8", "replace")[-500:] if sl.stderr else ""
+    return err, sl_err
+
+
 def run_preview(cfg):
     """يسحب فريم واحد من البث ويطلع صور توضح الـ crop عشان تظبطه بالمللي."""
     if not cfg.tiktok_url and not cfg.test_source:
@@ -758,32 +809,18 @@ def run_preview(cfg):
     outs = ["-map", "[f]", "-frames:v", "1", "-update", "1", f"{out}/1_source_full.png",
             "-map", "[bx]", "-frames:v", "1", "-update", "1", f"{out}/2_source_with_crop_box.png",
             "-map", "[cr]", "-frames:v", "1", "-update", "1", f"{out}/3_cropped_result.png"]
-    sl = None
     base = [FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-nostdin"]
     if cfg.test_source:
         cmd = base + ["-ss", "1", "-i", cfg.test_source, "-filter_complex", fg] + outs
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
         err = r.stderr
     else:
-        sl_cmd = [STREAMLINK, "--stdout", "--loglevel", "warning", "--stream-timeout", "20",
-                  "--http-timeout", "20", "--retry-open", "2"]
-        if cfg.streamlink_args:
-            sl_cmd += shlex.split(cfg.streamlink_args)
-        sl_cmd += [cfg.tiktok_url, "best"]
-        sl = subprocess.Popen(sl_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
-        cmd = base + ["-ss", "2", "-i", "pipe:0", "-filter_complex", fg] + outs
-        ff = subprocess.Popen(cmd, stdin=sl.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              start_new_session=True)
-        sl.stdout.close()
-        try:
-            _, e = ff.communicate(timeout=120)
-            err = e.decode("utf-8", "replace")
-        except subprocess.TimeoutExpired:
-            kill_proc(ff)
-            err = "timeout"
-        kill_proc(sl)
-        if not os.path.isfile(f"{out}/1_source_full.png"):
-            log("preview", "streamlink: " + (sl.stderr.read().decode("utf-8", "replace")[-500:] if sl.stderr else ""))
+        err, sl_err = _grab_preview_once(cfg, fg, outs, skip_origin=False)
+        if not os.path.isfile(f"{out}/1_source_full.png") and "Video codec (c) is not implemented" in err:
+            log("preview", "⚠ بث origin غير مدعوم — إعادة المحاولة بجودات H.264 (hd/sd)...")
+            err, sl_err = _grab_preview_once(cfg, fg, outs, skip_origin=True)
+        if not os.path.isfile(f"{out}/1_source_full.png") and sl_err:
+            log("preview", "streamlink: " + sl_err)
     if not os.path.isfile(f"{out}/1_source_full.png"):
         sys.exit(f"معرفتش أسحب فريم من المصدر: {err[-500:]}")
 
