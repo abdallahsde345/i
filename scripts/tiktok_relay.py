@@ -33,10 +33,10 @@ FFPROBE = os.environ.get("FFPROBE", "ffprobe")
 
 PROFILES = {
     #            عرض   ارتفاع  bitrate(kbps)  level
-    "4k60":    {"w": 3840, "h": 2160, "vb": 22000, "level": "5.2"},
-    "1440p60": {"w": 2560, "h": 1440, "vb": 14000, "level": "5.1"},
-    "1080p60": {"w": 1920, "h": 1080, "vb": 8000,  "level": "4.2"},
-    "720p60":  {"w": 1280, "h": 720,  "vb": 4500,  "level": "4.2"},
+    "4k60":    {"w": 3840, "h": 2160, "vb": 36000, "level": "5.2"},
+    "1440p60": {"w": 2560, "h": 1440, "vb": 18000, "level": "5.1"},
+    "1080p60": {"w": 1920, "h": 1080, "vb": 9000,  "level": "4.2"},
+    "720p60":  {"w": 1280, "h": 720,  "vb": 5000,  "level": "4.2"},
 }
 
 QUALITY_PRIORITY = (
@@ -59,12 +59,14 @@ QUALITY_PRIORITY = (
     "best",
 )
 
-# الأبعاد الهندسية الدقيقة لمربع المتحدث الرئيسي في تيك توك (7/32 إزاحة أفقية، y=0 من أعلى الإطار، 9/16 عرض وارتفاع)
+# قص دقيق لمربع المتحدث الرئيسي بنسبة 16:9 بدون أي شريط أسود سفلي أو جيست:
+# - المصدر العرضي (1920x1080 أو 1280x720): يقص من y=0 حتى 52.6% من الارتفاع ويضبط العرض تلقائياً لنسبة 16:9 في المنتصف
+# - المصدر الطولي (1080x1920 أو 720x1280): يقص مربع المتحدث العلوي (y=14.8%..44.3%) بنسبة 16:9
 DEFAULT_CROP = {
-    "x": "if(gt(ih,iw),0,trunc(iw*7/32/2)*2)",
-    "y": "if(gt(ih,iw),trunc((ih-iw*9/16)/2/2)*2,0)",
-    "w": "if(gt(ih,iw),trunc(iw/2)*2,trunc(iw*9/16/2)*2)",
-    "h": "if(gt(ih,iw),trunc(iw*9/16/2)*2,trunc(ih*9/16/2)*2)",
+    "x": "if(gt(ih,iw),trunc((iw-ih*0.295*16/9)/2/2)*2,trunc((iw-ih*0.526*16/9)/2/2)*2)",
+    "y": "if(gt(ih,iw),trunc(ih*0.148/2)*2,0)",
+    "w": "if(gt(ih,iw),trunc(ih*0.295*16/9/2)*2,trunc(ih*0.526*16/9/2)*2)",
+    "h": "if(gt(ih,iw),trunc(ih*0.295/2)*2,trunc(ih*0.526/2)*2)",
 }
 
 REDACT = []
@@ -354,10 +356,12 @@ def parse_args():
     ap.add_argument("--logo", default=env("LOGO_PATH", "assets/logo.png"))
     ap.add_argument("--logo-pct", type=float, default=float(env("LOGO_WIDTH_PCT", "12")))
     ap.add_argument("--logo-margin-pct", type=float, default=float(env("LOGO_MARGIN_PCT", "1.5")))
-    ap.add_argument("--intermediate", default=env("INTERMEDIATE", "1280x720"))
+    ap.add_argument("--intermediate", default=env("INTERMEDIATE", "960x540"))
     ap.add_argument("--preset", default=env("X264_PRESET", "ultrafast"))
     ap.add_argument("--tune", default=env("X264_TUNE", "zerolatency"))
-    ap.add_argument("--scale-flags", default=env("SCALE_FLAGS", "bicubic"))
+    ap.add_argument("--scale-flags", default=env("SCALE_FLAGS", "bilinear"))
+    ap.add_argument("--av-offset-ms", type=int, default=int(env("AV_OFFSET_MS", "0") or 0),
+                    help="إزاحة الصوت بالمللي ثانية (+ لتأخير الصوت، - لتقديم الصوت)")
     ap.add_argument("--max-runtime-min", type=float, default=float(env("MAX_RUNTIME_MIN", "345")))
     ap.add_argument("--prebuffer-sec", type=float, default=float(env("PREBUFFER_SEC", "1.0")))
     ap.add_argument("--max-buffer-sec", type=float, default=float(env("MAX_BUFFER_SEC", "2.5")))
@@ -379,7 +383,7 @@ def parse_args():
         a.iw, a.ih = [int(v) for v in a.intermediate.lower().split("x")]
         assert a.iw % 2 == 0 and a.ih % 2 == 0
     except Exception:
-        sys.exit("INTERMEDIATE لازم يكون بالشكل 1280x720 (أرقام زوجية)")
+        sys.exit("INTERMEDIATE لازم يكون بالشكل 960x540 (أرقام زوجية)")
     a.vsize = a.iw * a.ih * 3 // 2
 
     crop = dict(DEFAULT_CROP)
@@ -431,13 +435,13 @@ def prepare_logo(cfg):
 def build_pusher_cmd(cfg, vin, ain, out_args, logo_png):
     P = cfg.P
     W, H, vb = P["w"], P["h"], P["vb"]
-    min_vb = int(vb * 0.93)
-    max_vb = int(vb * 1.10)
+    min_vb = int(vb * 0.92)
+    max_vb = int(vb * 1.12)
     margin = int(round(W * cfg.logo_margin_pct / 100.0))
     cmd = [FFMPEG, "-hide_banner", "-loglevel", "warning", "-nostdin",
            "-nostats", "-progress", "pipe:1", "-stats_period", "2"]
-    cmd += ["-thread_queue_size", "256"] + vin
-    cmd += ["-thread_queue_size", "256"] + ain
+    cmd += ["-thread_queue_size", "512"] + vin
+    cmd += ["-thread_queue_size", "512"] + ain
     if logo_png:
         cmd += ["-loop", "1", "-framerate", str(FPS), "-i", logo_png]
         fg = (f"[0:v]scale={W}:{H}:flags={cfg.scale_flags},setsar=1[bg];"
@@ -447,13 +451,13 @@ def build_pusher_cmd(cfg, vin, ain, out_args, logo_png):
     else:
         fg = f"[0:v]scale={W}:{H}:flags={cfg.scale_flags},setsar=1,fps={FPS}[v]"
     cmd += ["-filter_complex", fg, "-map", "[v]", "-map", "1:a"]
+    # نعتمد على preset=ultrafast و tune=zerolatency الأصليين بدون إبطاء subme للحفاظ على سرعة > 1.2x عند 4K60
     cmd += ["-c:v", "libx264", "-preset", cfg.preset, "-tune", cfg.tune,
             "-threads", "0",
-            "-x264-params", "rc-lookahead=0:sync-lookahead=0:bframes=0:ref=1:subme=1:me=dia:trellis=0:scenecut=0",
             "-level:v", P["level"], "-pix_fmt", "yuv420p",
             "-r", str(FPS), "-g", "120", "-keyint_min", "120", "-sc_threshold", "0", "-bf", "0",
             "-b:v", f"{vb}k", "-minrate", f"{min_vb}k", "-maxrate", f"{max_vb}k", "-bufsize", f"{vb * 2}k"]
-    cmd += ["-c:a", "aac", "-b:a", "128k", "-ar", str(AUDIO_RATE), "-ac", "2"]
+    cmd += ["-c:a", "aac", "-b:a", "160k", "-ar", str(AUDIO_RATE), "-ac", "2"]
     cmd += ["-max_muxing_queue_size", "4096"] + out_args
     return cmd
 
@@ -581,6 +585,7 @@ class Hub:
         self.started = False
         self.prebuf = max(1, int(cfg.prebuffer_sec * FPS))
         self.max_frames = max(self.prebuf + 30, int(cfg.max_buffer_sec * FPS))
+        self.offset_ticks = int(round(cfg.av_offset_ms * FPS / 1000.0))
         self.ready = threading.Event()
         self.frames_in = 0
         self.last_in = 0.0
@@ -594,7 +599,6 @@ class Hub:
             self.started = False
 
     def _trim_overflow_locked(self):
-        # إسقاط الصوت والصورة معاً بنفس عدد التكات لمنع أي انزياح زمني بينهما
         while len(self.v_ticks) > self.max_frames and len(self.a_ticks) > self.max_frames:
             self.v_ticks.popleft()
             self.a_ticks.popleft()
@@ -624,8 +628,14 @@ class Hub:
     def pop_tick(self):
         with self.lock:
             if not self.started:
-                if len(self.v_ticks) >= self.prebuf and len(self.a_ticks) >= self.prebuf:
-                    # محاذاة البداية تماماً بحيث يتطابق عدد تكات الصوت والصورة
+                need = self.prebuf + abs(self.offset_ticks)
+                if len(self.v_ticks) >= need and len(self.a_ticks) >= need:
+                    if self.offset_ticks > 0:
+                        for _ in range(self.offset_ticks):
+                            self.v_ticks.popleft()
+                    elif self.offset_ticks < 0:
+                        for _ in range(-self.offset_ticks):
+                            self.a_ticks.popleft()
                     common = min(len(self.v_ticks), len(self.a_ticks))
                     while len(self.v_ticks) > common:
                         self.v_ticks.popleft()
@@ -640,7 +650,6 @@ class Hub:
                 audio = self.a_ticks.popleft()
                 return self.last, audio, False
 
-            # نقص لحظي لفريم واحد: نكرر آخر صورة لتكة واحدة فقط بدون تجميد البافر بالكامل
             self.underruns += 1
             return self.last, SILENCE, True
 
@@ -699,10 +708,11 @@ def resolve_ytdlp_cmd(cfg):
 
 def source_filtergraph(cfg, a_idx):
     c = cfg.crop_d
-    # القص + الحدة يتمّان هنا على الإطار الصغير قبل التكبير لـ 4K (جودة أعلى بدون استهلاك معالج)
+    # توحيد نقطة البداية PTS-STARTPTS بين الصوت والصورة لمنع أي تأخير في التزامن
     v = (f"[0:v:0]crop=w={_esc_ff(c['w'])}:h={_esc_ff(c['h'])}:x={_esc_ff(c['x'])}:y={_esc_ff(c['y'])},"
-         f"scale={cfg.iw}:{cfg.ih}:flags=lanczos,unsharp=3:3:0.35:3:3:0.0,setsar=1,fps={FPS},format=yuv420p[v]")
-    a = (f"[{a_idx}:a:0]aresample={AUDIO_RATE}:first_pts=0,"
+         f"scale={cfg.iw}:{cfg.ih}:flags=lanczos,unsharp=3:3:0.35:3:3:0.0,setsar=1,"
+         f"fps={FPS},setpts=PTS-STARTPTS,format=yuv420p[v]")
+    a = (f"[{a_idx}:a:0]asetpts=PTS-STARTPTS,aresample={AUDIO_RATE}:async=1:first_pts=0,"
          f"aformat=sample_fmts=s16:channel_layouts=stereo[a]")
     return v + ";" + a
 
