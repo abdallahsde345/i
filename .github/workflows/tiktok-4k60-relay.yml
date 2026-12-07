@@ -1,0 +1,115 @@
+name: tiktok-4k60-relay
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "stream = بث حقيقي | preview = صور الـ crop واللوجو | benchmark = اختبار قدرة المعالج"
+        type: choice
+        options: [stream, preview, benchmark]
+        default: stream
+      tiktok_username:
+        description: "يوزر نيم تيك توك (مثال: username أو @username) — أو Secret باسم TIKTOK_USERNAME"
+        type: string
+        required: false
+        default: ""
+      stream_key:
+        description: "Stream Key بتاع يوتيوب — الأفضل Secret باسم STREAM_KEY (الـ Inputs بتبان في صفحة الـ run)"
+        type: string
+        required: false
+        default: ""
+      profile:
+        description: "جودة الإخراج (4k60 = المطلوب)"
+        type: choice
+        options: [4k60, 1440p60, 1080p60, 720p60]
+        default: 4k60
+      video_bitrate_k:
+        description: "Bitrate للفيديو بالكيلوبت (فاضي = الافتراضي: 4k60=20000 / 1440p=12000 / 1080p=8000)"
+        type: string
+        required: false
+        default: ""
+      crop:
+        description: "تعديل الـ crop بالشكل x:y:w:h (بكسل من فريم المصدر) — فاضي = الافتراضي"
+        type: string
+        required: false
+        default: ""
+      auto_restart:
+        description: "لما الـ 6 ساعات تخلص، شغّل run جديد تلقائياً (بيستنى لحد ما القديم يقفل)"
+        type: boolean
+        default: false
+
+# بث واحد فقط: أي run جديد في وضع stream بيستنى في الطابور (مابيقتلش الشغال).
+# preview / benchmark ليهم group مستقل فمابيعطلوش البث.
+concurrency:
+  group: ${{ (inputs.mode || 'stream') == 'stream' && 'tiktok-4k60-relay' || format('tiktok-4k60-aux-{0}', github.run_id) }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write   # لازم لـ auto_restart فقط
+
+jobs:
+  relay:
+    runs-on: ubuntu-24.04          # 4 vCPU في الـ repos العامة (Public). الـ Private = 2 vCPU فقط!
+    timeout-minutes: 355           # حد GitHub الأقصى 360
+    env:
+      PYTHONUNBUFFERED: "1"
+      MODE: ${{ inputs.mode || 'stream' }}
+      PROFILE: ${{ inputs.profile || '4k60' }}
+      TIKTOK_USERNAME: ${{ inputs.tiktok_username || secrets.TIKTOK_USERNAME }}
+      STREAM_KEY: ${{ inputs.stream_key || secrets.STREAM_KEY }}
+      VIDEO_BITRATE_K: ${{ inputs.video_bitrate_k }}
+      CROP: ${{ inputs.crop }}
+      STREAMLINK_EXTRA_ARGS: ${{ secrets.STREAMLINK_EXTRA_ARGS }}   # اختياري: --http-proxy ... / --http-cookie ...
+      MAX_RUNTIME_MIN: "345"       # بيقفل بشكل منظم قبل حد الـ 6 ساعات
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Mask secrets
+        run: |
+          if [ -n "$STREAM_KEY" ]; then echo "::add-mask::$STREAM_KEY"; fi
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install ffmpeg + streamlink + yt-dlp
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg
+          python -m pip install --upgrade pip
+          python -m pip install --upgrade streamlink yt-dlp
+          ffmpeg -version | head -1
+          streamlink --version
+          echo "vCPU: $(nproc)"
+
+      - name: Run
+        id: relay
+        run: python3 scripts/tiktok_relay.py
+
+      - name: Upload preview images
+        if: ${{ !cancelled() && env.MODE == 'preview' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: crop-preview
+          path: preview/
+          if-no-files-found: warn
+
+      - name: Re-dispatch for continuous operation
+        if: ${{ !cancelled() && env.MODE == 'stream' && inputs.auto_restart && steps.relay.outputs.restart_needed == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IN_USER: ${{ inputs.tiktok_username }}
+          IN_KEY: ${{ inputs.stream_key }}
+          IN_BR: ${{ inputs.video_bitrate_k }}
+          IN_CROP: ${{ inputs.crop }}
+          IN_PROFILE: ${{ inputs.profile }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          args=(-f mode=stream -f "profile=$IN_PROFILE" -f auto_restart=true)
+          if [ -n "$IN_USER" ]; then args+=(-f "tiktok_username=$IN_USER"); fi
+          if [ -n "$IN_KEY" ];  then args+=(-f "stream_key=$IN_KEY"); fi
+          if [ -n "$IN_BR" ];   then args+=(-f "video_bitrate_k=$IN_BR"); fi
+          if [ -n "$IN_CROP" ]; then args+=(-f "crop=$IN_CROP"); fi
+          gh workflow run tiktok-4k60-relay.yml --ref "$REF_NAME" "${args[@]}"
