@@ -454,7 +454,7 @@ def build_pusher_cmd(cfg, vin, ain, out_args, logo_png):
 
     cmd += ["-c:v", "libx264", "-preset", cfg.preset, "-tune", cfg.tune,
             "-threads", "0",
-            "-x264-params", "sliced-threads=1:rc-lookahead=0:sync-lookahead=0:bframes=0:scenecut=0:aq-mode=0:deblock=0:0",
+            "-x264-params", "sliced-threads=1:rc-lookahead=0:sync-lookahead=0:bframes=0:scenecut=0:aq-mode=0",
             "-level:v", P["level"], "-pix_fmt", "yuv420p",
             "-r", str(FPS), "-g", "120", "-keyint_min", "120", "-sc_threshold", "0", "-bf", "0",
             "-b:v", f"{vb}k", "-minrate", f"{min_vb}k", "-maxrate", f"{max_vb}k", "-bufsize", f"{vb * 2}k"]
