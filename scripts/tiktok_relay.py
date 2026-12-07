@@ -33,35 +33,41 @@ FFPROBE = os.environ.get("FFPROBE", "ffprobe")
 
 PROFILES = {
     #            عرض   ارتفاع  bitrate(kbps)  level
-    "4k60":    {"w": 3840, "h": 2160, "vb": 24000, "level": "5.2"},
+    "4k60":    {"w": 3840, "h": 2160, "vb": 25000, "level": "5.2"},
     "1440p60": {"w": 2560, "h": 1440, "vb": 14000, "level": "5.1"},
     "1080p60": {"w": 1920, "h": 1080, "vb": 8000,  "level": "4.2"},
     "720p60":  {"w": 1280, "h": 720,  "vb": 4500,  "level": "4.2"},
 }
 
-H264_PRIORITY = (
+# ترتيب الجودات: أعلى جودة 60fps من تيك توك أولاً (مع تحويل ByteDance HEVC إلى Enhanced FLV تلقائياً)
+QUALITY_PRIORITY = (
+    "h265_uhd_60",
+    "h265_origin",
     "h264_uhd",
+    "h265_hd_60",
+    "h265_hd",
     "h264_hd",
-    "h264_sd",
-    "h264_ld",
     "1080p60",
     "1080p",
     "720p60",
     "720p",
     "uhd",
     "hd",
+    "h265_sd",
+    "h264_sd",
     "sd",
-    "ld",
     "origin",
     "best",
 )
 
-# قص مربع المتحدث الرئيسي بالعرض (16:9) وإخفاء الجيست والسواد الجانبي بالكامل
+# قص مربع المتحدث الرئيسي بالعرض (16:9) وإخفاء الجيست والسواد الجانبي بالكامل:
+# - إذا كان المصدر عرضي (iw >= ih، مثل 1280x720): يقص مربع المتحدث في المنتصف العلوي (x=22.7%, y=2.8%, w=54.6%)
+# - إذا كان المصدر طولي (ih > iw، مثل 720x1280): يقص الجزء العلوي بعرض كامل 16:9
 DEFAULT_CROP = {
-    "x": "if(gt(ih,iw),trunc(iw*0.228/2)*2,0)",
-    "y": "if(gt(ih,iw),trunc(ih*0.015/2)*2,0)",
-    "w": "if(gt(ih,iw),trunc(iw*0.544/2)*2,trunc(iw/2)*2)",
-    "h": "if(gt(ih,iw),trunc(iw*0.544*9/16/2)*2,trunc(iw*9/16/2)*2)",
+    "x": "if(gt(ih,iw),0,trunc(iw*0.227/2)*2)",
+    "y": "if(gt(ih,iw),0,trunc(ih*0.028/2)*2)",
+    "w": "if(gt(ih,iw),trunc(iw/2)*2,trunc(iw*0.546/2)*2)",
+    "h": "if(gt(ih,iw),trunc(iw*9/16/2)*2,trunc(iw*0.546*9/16/2)*2)",
 }
 
 REDACT = []
@@ -180,6 +186,95 @@ def eval_expr(expr, iw, ih):
         return None
 
 
+# ───────────────────────────── محوّل ByteDance FLV HEVC -> Enhanced FLV ─────────────────────────────
+class FlvHevcAdapter:
+    """يحول ترويسة الفيديو HEVC (codec_id=12) في تيك توك إلى Enhanced FLV (hvc1) ليقرأها FFmpeg بأعلى جودة."""
+
+    def __init__(self):
+        self.buf = bytearray()
+        self.header_done = False
+        self.passthrough = False
+
+    def feed(self, chunk: bytes) -> bytes:
+        if self.passthrough:
+            return chunk
+        self.buf.extend(chunk)
+        out = bytearray()
+
+        if not self.header_done:
+            if len(self.buf) < 9:
+                return b""
+            if self.buf[:3] != b"FLV":
+                self.passthrough = True
+                res = bytes(self.buf)
+                self.buf.clear()
+                return res
+            hdr_len = int.from_bytes(self.buf[5:9], "big")
+            if len(self.buf) < hdr_len + 4:
+                return b""
+            out.extend(self.buf[:hdr_len + 4])
+            del self.buf[:hdr_len + 4]
+            self.header_done = True
+
+        pos = 0
+        total = len(self.buf)
+        while pos + 11 <= total:
+            tag_type = self.buf[pos]
+            data_size = int.from_bytes(self.buf[pos + 1:pos + 4], "big")
+            tag_end = pos + 11 + data_size + 4
+            if tag_end > total:
+                break
+
+            if tag_type == 9 and data_size >= 5:
+                b0 = self.buf[pos + 11]
+                codec_id = b0 & 0x0F
+                if codec_id == 12:
+                    frame_type = (b0 >> 4) & 0x07
+                    pkt_type = self.buf[pos + 12]
+                    ex_b0 = 0x80 | (frame_type << 4) | (pkt_type & 0x0F)
+                    payload_rest = self.buf[pos + 16:pos + 11 + data_size]
+                    if pkt_type == 1:
+                        cts = self.buf[pos + 13:pos + 16]
+                        new_payload = bytes([ex_b0]) + b"hvc1" + bytes(cts) + bytes(payload_rest)
+                    else:
+                        new_payload = bytes([ex_b0]) + b"hvc1" + bytes(payload_rest)
+                    new_size = len(new_payload)
+                    out.append(9)
+                    out.extend(new_size.to_bytes(3, "big"))
+                    out.extend(self.buf[pos + 4:pos + 11])
+                    out.extend(new_payload)
+                    out.extend((11 + new_size).to_bytes(4, "big"))
+                    pos = tag_end
+                    continue
+
+            out.extend(self.buf[pos:tag_end])
+            pos = tag_end
+
+        if pos > 0:
+            del self.buf[:pos]
+        return bytes(out)
+
+
+def pipe_streamlink_to_ffmpeg(sl_fd, ff_stdin, stop_evt, closed_evt):
+    adapter = FlvHevcAdapter()
+    try:
+        while not closed_evt.is_set() and not stop_evt.is_set():
+            chunk = sl_fd.read(65536)
+            if not chunk:
+                break
+            adapted = adapter.feed(chunk)
+            if adapted:
+                ff_stdin.write(adapted)
+                ff_stdin.flush()
+    except Exception:
+        pass
+    finally:
+        try:
+            ff_stdin.close()
+        except Exception:
+            pass
+
+
 # ───────────────────────────── Streamlink Session ─────────────────────────────
 def make_sl_session(extra_args=""):
     session = streamlink.Streamlink()
@@ -231,11 +326,11 @@ def select_tiktok_stream(streams, bad_qualities, preferred=""):
     candidates = []
     if preferred and preferred not in ("auto", "best"):
         candidates.append(preferred)
-    for q in H264_PRIORITY:
+    for q in QUALITY_PRIORITY:
         if q not in candidates:
             candidates.append(q)
     for q in streams.keys():
-        if q not in candidates and q != "worst":
+        if q not in candidates and q not in ("worst", "h264_ao"):
             candidates.append(q)
 
     for q in candidates:
@@ -262,13 +357,13 @@ def parse_args():
     ap.add_argument("--logo", default=env("LOGO_PATH", "assets/logo.png"))
     ap.add_argument("--logo-pct", type=float, default=float(env("LOGO_WIDTH_PCT", "12")))
     ap.add_argument("--logo-margin-pct", type=float, default=float(env("LOGO_MARGIN_PCT", "1.5")))
-    ap.add_argument("--intermediate", default=env("INTERMEDIATE", "960x540"))
-    ap.add_argument("--preset", default=env("X264_PRESET", "ultrafast"))
+    ap.add_argument("--intermediate", default=env("INTERMEDIATE", "1920x1080"))
+    ap.add_argument("--preset", default=env("X264_PRESET", "superfast"))
     ap.add_argument("--tune", default=env("X264_TUNE", "zerolatency"))
-    ap.add_argument("--scale-flags", default=env("SCALE_FLAGS", "bicubic"))
+    ap.add_argument("--scale-flags", default=env("SCALE_FLAGS", "lanczos"))
     ap.add_argument("--max-runtime-min", type=float, default=float(env("MAX_RUNTIME_MIN", "345")))
-    ap.add_argument("--prebuffer-sec", type=float, default=float(env("PREBUFFER_SEC", "1.0")))
-    ap.add_argument("--max-buffer-sec", type=float, default=float(env("MAX_BUFFER_SEC", "3.0")))
+    ap.add_argument("--prebuffer-sec", type=float, default=float(env("PREBUFFER_SEC", "1.5")))
+    ap.add_argument("--max-buffer-sec", type=float, default=float(env("MAX_BUFFER_SEC", "3.5")))
     ap.add_argument("--stall-timeout", type=float, default=float(env("STALL_TIMEOUT", "10")))
     ap.add_argument("--start-timeout", type=float, default=float(env("START_TIMEOUT", "45")))
     ap.add_argument("--write-stall", type=float, default=float(env("WRITE_STALL_SEC", "20")))
@@ -287,7 +382,7 @@ def parse_args():
         a.iw, a.ih = [int(v) for v in a.intermediate.lower().split("x")]
         assert a.iw % 2 == 0 and a.ih % 2 == 0
     except Exception:
-        sys.exit("INTERMEDIATE لازم يكون بالشكل 960x540 (أرقام زوجية)")
+        sys.exit("INTERMEDIATE لازم يكون بالشكل 1920x1080 (أرقام زوجية)")
     a.vsize = a.iw * a.ih * 3 // 2
 
     crop = dict(DEFAULT_CROP)
@@ -348,16 +443,16 @@ def build_pusher_cmd(cfg, vin, ain, out_args, logo_png):
     cmd += ["-thread_queue_size", "128"] + ain
     if logo_png:
         cmd += ["-loop", "1", "-framerate", str(FPS), "-i", logo_png]
-        fg = (f"[0:v]scale={W}:{H}:flags={cfg.scale_flags},setsar=1[bg];"
+        fg = (f"[0:v]scale={W}:{H}:flags={cfg.scale_flags},unsharp=3:3:0.35:3:3:0.0,setsar=1[bg];"
               f"[2:v]format=yuva420p[lg];"
               f"[bg][lg]overlay=x=main_w-overlay_w-{margin}:y={margin}:"
               f"format=yuv420:eof_action=repeat,fps={FPS}[v]")
     else:
-        fg = f"[0:v]scale={W}:{H}:flags={cfg.scale_flags},setsar=1,fps={FPS}[v]"
+        fg = f"[0:v]scale={W}:{H}:flags={cfg.scale_flags},unsharp=3:3:0.35:3:3:0.0,setsar=1,fps={FPS}[v]"
     cmd += ["-filter_complex", fg, "-map", "[v]", "-map", "1:a"]
     cmd += ["-c:v", "libx264", "-preset", cfg.preset, "-tune", cfg.tune,
             "-threads", "0",
-            "-x264-params", "rc-lookahead=0:sync-lookahead=0:bframes=0:ref=1:subme=1:me=dia:trellis=0:scenecut=0",
+            "-x264-params", "rc-lookahead=0:sync-lookahead=0:bframes=0:scenecut=0",
             "-level:v", P["level"], "-pix_fmt", "yuv420p",
             "-r", str(FPS), "-g", "120", "-keyint_min", "120", "-sc_threshold", "0", "-bf", "0",
             "-b:v", f"{vb}k", "-minrate", f"{min_vb}k", "-maxrate", f"{max_vb}k", "-bufsize", f"{vb * 2}k"]
@@ -477,7 +572,7 @@ class Pusher(threading.Thread):
         log("push", f"ffmpeg خرج بكود {rc}")
 
 
-# ───────────────────────────── الـ Buffer (jitter buffer) ─────────────────────────────
+# ───────────────────────────── الـ Buffer (تزامن 1:1 بين الصوت والصورة) ─────────────────────────────
 class Hub:
     def __init__(self, cfg):
         self.lock = threading.Lock()
@@ -496,6 +591,12 @@ class Hub:
         self.underruns = 0
         self.dropped = 0
 
+    def reset_for_new_session(self):
+        with self.lock:
+            self.v.clear()
+            self.a.clear()
+            self.buffering = True
+
     def push_video(self, fr):
         with self.lock:
             self.v.append(fr)
@@ -504,7 +605,7 @@ class Hub:
             while len(self.v) > self.max_frames:
                 self.v.popleft()
                 self.dropped += 1
-            if len(self.v) >= self.prebuf:
+            if len(self.v) >= self.prebuf and len(self.a) >= self.prebuf * AUDIO_TICK_BYTES:
                 self.ready.set()
 
     def push_audio(self, data):
@@ -513,27 +614,34 @@ class Hub:
             if len(self.a) > self.max_audio:
                 cut = len(self.a) - self.max_audio
                 del self.a[:cut - cut % 4]
+            if len(self.v) >= self.prebuf and len(self.a) >= self.prebuf * AUDIO_TICK_BYTES:
+                self.ready.set()
 
     def pop_tick(self):
         with self.lock:
-            if self.buffering and len(self.v) >= self.prebuf:
-                self.buffering = False
-                keep = len(self.v) * AUDIO_TICK_BYTES
-                if len(self.a) > keep:
-                    cut = len(self.a) - keep
-                    del self.a[:cut - cut % 4]
+            a_ticks = len(self.a) // AUDIO_TICK_BYTES
+            if self.buffering:
+                # ننتظر امتلاء بافر الفيديو والصوت معاً ثم نطابق بدايتهما عند نفس التكة بالظبط
+                if len(self.v) >= self.prebuf and a_ticks >= self.prebuf:
+                    self.buffering = False
+                    common = min(len(self.v), a_ticks)
+                    while len(self.v) > common:
+                        self.v.popleft()
+                    excess_a = len(self.a) - (common * AUDIO_TICK_BYTES)
+                    if excess_a > 0:
+                        del self.a[:excess_a]
+
             if not self.buffering:
-                if self.v:
+                if self.v and len(self.a) >= AUDIO_TICK_BYTES:
                     self.last = self.v.popleft()
+                    audio = bytes(self.a[:AUDIO_TICK_BYTES])
+                    del self.a[:AUDIO_TICK_BYTES]
+                    return self.last, audio, False
                 else:
                     self.buffering = True
                     self.underruns += 1
-            if not self.buffering and len(self.a) >= AUDIO_TICK_BYTES:
-                audio = bytes(self.a[:AUDIO_TICK_BYTES])
-                del self.a[:AUDIO_TICK_BYTES]
-            else:
-                audio = SILENCE
-            return self.last, audio, self.buffering
+
+            return self.last, SILENCE, True
 
     def level(self):
         with self.lock:
@@ -574,7 +682,7 @@ def resolve_ytdlp_cmd(cfg):
             "AppleWebKit/537.36 (KHTML, like Gecko) "
             "Chrome/131.0.0.0 Safari/537.36"
         ),
-        "-f", "b[vcodec^=avc]/best[vcodec^=avc]/b/best",
+        "-f", "b/best",
         "-o", "-",
         cfg.tiktok_url,
     ]
@@ -584,7 +692,7 @@ def source_filtergraph(cfg, a_idx):
     c = cfg.crop_d
     v = (f"[0:v:0]crop=w={_esc_ff(c['w'])}:h={_esc_ff(c['h'])}:x={_esc_ff(c['x'])}:y={_esc_ff(c['y'])},"
          f"scale={cfg.iw}:{cfg.ih}:flags=lanczos,setsar=1,fps={FPS},format=yuv420p[v]")
-    a = (f"[{a_idx}:a:0]aresample={AUDIO_RATE}:async=1:first_pts=0,"
+    a = (f"[{a_idx}:a:0]aresample={AUDIO_RATE}:async=1:min_hard_comp=0.100:first_pts=0,"
          f"aformat=sample_fmts=s16:channel_layouts=stereo[a]")
     return v + ";" + a
 
@@ -643,6 +751,7 @@ class SourceFeeder(threading.Thread):
 
     def run_once(self, mode):
         cfg, hub = self.cfg, self.hub
+        hub.reset_for_new_session()
         vr, vw = os.pipe()
         ar, aw = os.pipe()
         bigger_pipe(vr)
@@ -689,7 +798,7 @@ class SourceFeeder(threading.Thread):
                    "-fflags", "+genpts+discardcorrupt",
                    "-analyzeduration", "5000000", "-probesize", "5000000"] + pre
             cmd += ["-filter_complex", source_filtergraph(cfg, 0),
-                    "-map", "[v]", "-c:v", "rawvideo", "-pix_fmt", "yuv420p",
+                    "-map", "[v]", "-fps_mode", "cfr", "-c:v", "rawvideo", "-pix_fmt", "yuv420p",
                     "-flush_packets", "1", "-f", "rawvideo", f"pipe:{vw}",
                     "-map", "[a]", "-c:a", "pcm_s16le", "-ar", str(AUDIO_RATE), "-ac", "2",
                     "-flush_packets", "1", "-f", "s16le", f"pipe:{aw}"]
@@ -712,22 +821,11 @@ class SourceFeeder(threading.Thread):
                 pull_proc.stdout.close()
 
         if sl_fd is not None and ff.stdin is not None:
-            def feed_sl_pipe():
-                try:
-                    while not session_closed.is_set() and not self.stop_evt.is_set():
-                        chunk = sl_fd.read(65536)
-                        if not chunk:
-                            break
-                        ff.stdin.write(chunk)
-                        ff.stdin.flush()
-                except Exception:
-                    pass
-                finally:
-                    try:
-                        ff.stdin.close()
-                    except Exception:
-                        pass
-            threading.Thread(target=feed_sl_pipe, daemon=True).start()
+            threading.Thread(
+                target=pipe_streamlink_to_ffmpeg,
+                args=(sl_fd, ff.stdin, self.stop_evt, session_closed),
+                daemon=True,
+            ).start()
 
         def pump_ff_err():
             window, count = int(time.time()), 0
@@ -776,7 +874,7 @@ class SourceFeeder(threading.Thread):
         if unsupported_codec.is_set() and chosen_q:
             self.bad_qualities.add(chosen_q)
             self._fast_retry = True
-            log("source", f"⚠ الجودة {chosen_q} بصيغة HEVC غير مدعومة — حظرها والتبديل فوراً للجودة التالية")
+            log("source", f"⚠ الجودة {chosen_q} غير مدعومة — التبديل فوراً للجودة التالية")
 
         if sl_fd is not None:
             try:
@@ -811,7 +909,7 @@ def run_stream(cfg):
     src.start()
 
     if not cfg.no_wait_source:
-        log("main", "مستني أول فريمات من TikTok قبل ما أفتح الوجهة...")
+        log("main", "مستني تزامن أول فريمات الصوت والصورة من TikTok قبل ما أفتح الوجهة...")
         while not stop.is_set() and not hub.ready.is_set() and time.monotonic() < deadline:
             stop.wait(0.2)
     push.start()
@@ -827,7 +925,7 @@ def run_stream(cfg):
                         f"bitrate={push.prog.get('bitrate')} push_restarts={push.restarts} "
                         f"src_attempts={src.attempts} skipped_ticks={skipped}")
             if sp is not None and sp < 0.95:
-                log("stat", "⚠ المعالج مش لاحق (speed < 1.0) — قلّل الـ profile (1440p60 / 1080p60)")
+                log("stat", "⚠ المعالج مش لاحق (speed < 1.0) — جرب X264_PRESET=ultrafast أو profile أقل")
     threading.Thread(target=stats, daemon=True).start()
 
     tick = 1.0 / FPS
@@ -892,7 +990,7 @@ def run_benchmark(cfg):
     if med >= 1.3:
         log("bench", "✔ ممتاز: فيه هامش كفاية لـ Stage A (decode/crop) والبث الحقيقي")
     elif med >= 1.0:
-        log("bench", "⚠ حدّي: هيشتغل بس ممكن يتقطع لما المصدر يعمل reconnect — يفضل profile أقل")
+        log("bench", "⚠ حدّي: هيشتغل بس ممكن يتقطع لما المصدر يعمل reconnect — يفضل preset أسرع")
     else:
         log("bench", "✘ مش هيلحق real-time: استخدم PROFILE=1440p60 أو 1080p60")
     ghs = os.environ.get("GITHUB_STEP_SUMMARY")
@@ -936,29 +1034,19 @@ def run_preview(cfg):
             cmd = base + ["-ss", "2", "-i", "pipe:0", "-filter_complex", fg] + outs
             ff = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                   start_new_session=True)
-
-            def feed_prev():
-                try:
-                    while ff.poll() is None:
-                        chunk = sl_fd.read(65536)
-                        if not chunk:
-                            break
-                        ff.stdin.write(chunk)
-                        ff.stdin.flush()
-                except Exception:
-                    pass
-                finally:
-                    try:
-                        ff.stdin.close()
-                    except Exception:
-                        pass
-            threading.Thread(target=feed_prev, daemon=True).start()
+            closed = threading.Event()
+            threading.Thread(
+                target=pipe_streamlink_to_ffmpeg,
+                args=(sl_fd, ff.stdin, closed, closed),
+                daemon=True,
+            ).start()
             try:
                 _, e = ff.communicate(timeout=60)
                 err = e.decode("utf-8", "replace")
             except subprocess.TimeoutExpired:
                 kill_proc(ff)
                 err = "timeout"
+            closed.set()
             try:
                 sl_fd.close()
             except Exception:
