@@ -3,15 +3,6 @@
 """
 TikTok LIVE  ->  RTMP restream  (crop المتحدث الرئيسي + 4K60 + لوجو)  على GitHub Actions
 ===========================================================================================
-
-المعمارية:
-  [Streamlink API / yt-dlp]──►[Stage A: ffmpeg]──raw 720p60 + raw audio──►[Python jitter-buffer + clock]
-        (بيتعاد تشغيله تلقائي)     decode + CROP + scale                      │  (بيدق 60 مرة/ثانية
-                                                                             │   ويكرر آخر فريم + صمت
-                                                                             │   لو المصدر وقع)
-                                                                             ▼
-                                                                [Stage B: ffmpeg واحد طويل العمر]
-                                                                scale 4K + logo + libx264 + AAC ──► RTMP
 """
 import argparse
 import collections
@@ -42,13 +33,12 @@ FFPROBE = os.environ.get("FFPROBE", "ffprobe")
 
 PROFILES = {
     #            عرض   ارتفاع  bitrate(kbps)  level
-    "4k60":    {"w": 3840, "h": 2160, "vb": 20000, "level": "5.2"},
-    "1440p60": {"w": 2560, "h": 1440, "vb": 12000, "level": "5.1"},
+    "4k60":    {"w": 3840, "h": 2160, "vb": 24000, "level": "5.2"},
+    "1440p60": {"w": 2560, "h": 1440, "vb": 14000, "level": "5.1"},
     "1080p60": {"w": 1920, "h": 1080, "vb": 8000,  "level": "4.2"},
     "720p60":  {"w": 1280, "h": 720,  "vb": 4500,  "level": "4.2"},
 }
 
-# ترتيب الجودات: H.264 أولاً لتجنب خطأ Video codec (c) الخاص ببثوث HEVC في حاوية FLV
 H264_PRIORITY = (
     "h264_uhd",
     "h264_hd",
@@ -66,12 +56,12 @@ H264_PRIORITY = (
     "best",
 )
 
-# ───── قيم الـ CROP الافتراضية (معادلات ffmpeg نسبة لأبعاد فريم المصدر iw / ih) ─────
+# قص مربع المتحدث الرئيسي بالعرض (16:9) وإخفاء الجيست والسواد الجانبي بالكامل
 DEFAULT_CROP = {
-    "x": "trunc(iw*0.005/2)*2",
-    "y": "0",
-    "w": "trunc(iw*0.99/2)*2",
-    "h": "trunc(iw*0.99*9/16/2)*2",
+    "x": "if(gt(ih,iw),trunc(iw*0.228/2)*2,0)",
+    "y": "if(gt(ih,iw),trunc(ih*0.015/2)*2,0)",
+    "w": "if(gt(ih,iw),trunc(iw*0.544/2)*2,trunc(iw/2)*2)",
+    "h": "if(gt(ih,iw),trunc(iw*0.544*9/16/2)*2,trunc(iw*9/16/2)*2)",
 }
 
 REDACT = []
@@ -141,7 +131,6 @@ def terminate_proc(p):
 
 
 def pump_lines(stream, tag, max_per_sec=15):
-    """يقرأ stderr لعملية ويطبعه في اللوج (مع حد أقصى للسطور في الثانية)."""
     def run():
         window, count = int(time.time()), 0
         try:
@@ -169,12 +158,24 @@ def set_output(key, value):
             f.write(f"{key}={value}\n")
 
 
+def _esc_ff(expr):
+    return expr.replace("\\,", ",").replace(",", "\\,")
+
+
 def eval_expr(expr, iw, ih):
-    ns = {"iw": iw, "ih": ih, "in_w": iw, "in_h": ih, "trunc": math.trunc,
-          "floor": math.floor, "ceil": math.ceil, "round": round,
-          "min": min, "max": max, "abs": abs}
+    clean = expr.replace("\\,", ",")
+    ns = {
+        "iw": iw, "ih": ih, "in_w": iw, "in_h": ih,
+        "trunc": math.trunc, "floor": math.floor, "ceil": math.ceil, "round": round,
+        "min": min, "max": max, "abs": abs,
+        "gt": lambda a, b: 1 if a > b else 0,
+        "gte": lambda a, b: 1 if a >= b else 0,
+        "lt": lambda a, b: 1 if a < b else 0,
+        "lte": lambda a, b: 1 if a <= b else 0,
+        "if": lambda cond, a, b=0: a if cond else b,
+    }
     try:
-        return int(eval(expr, {"__builtins__": {}}, ns))
+        return int(eval(clean, {"__builtins__": {}}, ns))
     except Exception:
         return None
 
@@ -250,20 +251,18 @@ def select_tiktok_stream(streams, bad_qualities, preferred=""):
 def parse_args():
     ap = argparse.ArgumentParser(description="TikTok LIVE -> RTMP relay (crop + 4K60 + logo)")
     ap.add_argument("--mode", default=env("MODE", "stream"), choices=["stream", "preview", "benchmark"])
-    ap.add_argument("--tiktok-username", default=env("TIKTOK_USERNAME"), help="اليوزر نيم (مع @ أو من غيرها)")
-    ap.add_argument("--tiktok-url", default=env("TIKTOK_URL"), help="اختياري: رابط كامل بدل اليوزر نيم")
+    ap.add_argument("--tiktok-username", default=env("TIKTOK_USERNAME"))
+    ap.add_argument("--tiktok-url", default=env("TIKTOK_URL"))
     ap.add_argument("--rtmp-url", default=env("RTMP_URL", "rtmp://a.rtmp.youtube.com/live2"))
     ap.add_argument("--stream-key", default=env("STREAM_KEY"))
     ap.add_argument("--profile", default=env("PROFILE", "4k60"), choices=list(PROFILES))
-    ap.add_argument("--quality", default=env("QUALITY", "auto"), help="جودة المصدر (الافتراضي auto يختار h264_uhd/h264_hd)")
+    ap.add_argument("--quality", default=env("QUALITY", "auto"))
     ap.add_argument("--bitrate-k", type=int, default=int(env("VIDEO_BITRATE_K", "0") or 0))
-    ap.add_argument("--crop", default=env("CROP"), help="x:y:w:h  (بكسل أو معادلات ffmpeg)")
+    ap.add_argument("--crop", default=env("CROP"))
     ap.add_argument("--logo", default=env("LOGO_PATH", "assets/logo.png"))
-    ap.add_argument("--logo-pct", type=float, default=float(env("LOGO_WIDTH_PCT", "12")),
-                    help="عرض اللوجو كنسبة % من عرض الفيديو الخارج")
+    ap.add_argument("--logo-pct", type=float, default=float(env("LOGO_WIDTH_PCT", "12")))
     ap.add_argument("--logo-margin-pct", type=float, default=float(env("LOGO_MARGIN_PCT", "1.5")))
-    ap.add_argument("--intermediate", default=env("INTERMEDIATE", "1280x720"),
-                    help="دقة المنطقة بعد الـ crop بين Stage A و B")
+    ap.add_argument("--intermediate", default=env("INTERMEDIATE", "960x540"))
     ap.add_argument("--preset", default=env("X264_PRESET", "ultrafast"))
     ap.add_argument("--tune", default=env("X264_TUNE", "zerolatency"))
     ap.add_argument("--scale-flags", default=env("SCALE_FLAGS", "bicubic"))
@@ -273,16 +272,11 @@ def parse_args():
     ap.add_argument("--stall-timeout", type=float, default=float(env("STALL_TIMEOUT", "10")))
     ap.add_argument("--start-timeout", type=float, default=float(env("START_TIMEOUT", "45")))
     ap.add_argument("--write-stall", type=float, default=float(env("WRITE_STALL_SEC", "20")))
-    ap.add_argument("--offline-exit-min", type=float, default=float(env("OFFLINE_EXIT_MIN", "0")),
-                    help="لو المصدر فصل أكتر من كده يقفل الريلاي (0 = أبداً)")
-    ap.add_argument("--no-wait-source", action="store_true",
-                    default=env("WAIT_FOR_SOURCE", "1") == "0",
-                    help="ابدأ RTMP فوراً بشاشة سودا قبل ما المصدر يشتغل")
-    ap.add_argument("--no-ytdlp-fallback", action="store_true",
-                    default=env("YTDLP_FALLBACK", "1") == "0")
-    ap.add_argument("--streamlink-args", default=env("STREAMLINK_EXTRA_ARGS"),
-                    help="مثال: --http-proxy http://... أو --http-cookie sessionid=...")
-    ap.add_argument("--test-source", default=env("TEST_SOURCE"), help="ملف فيديو بدل TikTok (للاختبار)")
+    ap.add_argument("--offline-exit-min", type=float, default=float(env("OFFLINE_EXIT_MIN", "0")))
+    ap.add_argument("--no-wait-source", action="store_true", default=env("WAIT_FOR_SOURCE", "1") == "0")
+    ap.add_argument("--no-ytdlp-fallback", action="store_true", default=env("YTDLP_FALLBACK", "1") == "0")
+    ap.add_argument("--streamlink-args", default=env("STREAMLINK_EXTRA_ARGS"))
+    ap.add_argument("--test-source", default=env("TEST_SOURCE"))
     ap.add_argument("--bench-sec", type=int, default=int(env("BENCH_SEC", "45")))
     a = ap.parse_args()
 
@@ -293,7 +287,7 @@ def parse_args():
         a.iw, a.ih = [int(v) for v in a.intermediate.lower().split("x")]
         assert a.iw % 2 == 0 and a.ih % 2 == 0
     except Exception:
-        sys.exit("INTERMEDIATE لازم يكون بالشكل 1280x720 (أرقام زوجية)")
+        sys.exit("INTERMEDIATE لازم يكون بالشكل 960x540 (أرقام زوجية)")
     a.vsize = a.iw * a.ih * 3 // 2
 
     crop = dict(DEFAULT_CROP)
@@ -324,7 +318,6 @@ def parse_args():
 
 # ───────────────────────────── Stage B: الـ Pusher ─────────────────────────────
 def prepare_logo(cfg):
-    """يجهز اللوجو بالحجم النهائي مرة واحدة (أخف على المعالج من تصغيره 60 مرة/ثانية)."""
     if not cfg.logo:
         return None
     if not os.path.isfile(cfg.logo):
@@ -346,6 +339,8 @@ def prepare_logo(cfg):
 def build_pusher_cmd(cfg, vin, ain, out_args, logo_png):
     P = cfg.P
     W, H, vb = P["w"], P["h"], P["vb"]
+    min_vb = int(vb * 0.90)
+    max_vb = int(vb * 1.08)
     margin = int(round(W * cfg.logo_margin_pct / 100.0))
     cmd = [FFMPEG, "-hide_banner", "-loglevel", "warning", "-nostdin",
            "-nostats", "-progress", "pipe:1", "-stats_period", "2"]
@@ -361,9 +356,11 @@ def build_pusher_cmd(cfg, vin, ain, out_args, logo_png):
         fg = f"[0:v]scale={W}:{H}:flags={cfg.scale_flags},setsar=1,fps={FPS}[v]"
     cmd += ["-filter_complex", fg, "-map", "[v]", "-map", "1:a"]
     cmd += ["-c:v", "libx264", "-preset", cfg.preset, "-tune", cfg.tune,
+            "-threads", "0",
+            "-x264-params", "rc-lookahead=0:sync-lookahead=0:bframes=0:ref=1:subme=1:me=dia:trellis=0:scenecut=0",
             "-level:v", P["level"], "-pix_fmt", "yuv420p",
             "-r", str(FPS), "-g", "120", "-keyint_min", "120", "-sc_threshold", "0", "-bf", "0",
-            "-b:v", f"{vb}k", "-maxrate", f"{vb}k", "-bufsize", f"{vb * 2}k"]
+            "-b:v", f"{vb}k", "-minrate", f"{min_vb}k", "-maxrate", f"{max_vb}k", "-bufsize", f"{vb * 2}k"]
     cmd += ["-c:a", "aac", "-b:a", "128k", "-ar", str(AUDIO_RATE), "-ac", "2"]
     cmd += ["-max_muxing_queue_size", "2048"] + out_args
     return cmd
@@ -387,8 +384,6 @@ def parse_progress_line(line, store):
 
 
 class Pusher(threading.Thread):
-    """Stage B: ffmpeg واحد طويل العمر. لو وقع (مثلاً RTMP اتقفل) بيتعاد تشغيله لوحده."""
-
     def __init__(self, cfg, logo_png, stop):
         super().__init__(name="pusher", daemon=True)
         self.cfg, self.logo, self.stop_evt = cfg, logo_png, stop
@@ -587,8 +582,8 @@ def resolve_ytdlp_cmd(cfg):
 
 def source_filtergraph(cfg, a_idx):
     c = cfg.crop_d
-    v = (f"[0:v:0]crop=w={c['w']}:h={c['h']}:x={c['x']}:y={c['y']},"
-         f"scale={cfg.iw}:{cfg.ih}:flags=bicubic,setsar=1,fps={FPS},format=yuv420p[v]")
+    v = (f"[0:v:0]crop=w={_esc_ff(c['w'])}:h={_esc_ff(c['h'])}:x={_esc_ff(c['x'])}:y={_esc_ff(c['y'])},"
+         f"scale={cfg.iw}:{cfg.ih}:flags=lanczos,setsar=1,fps={FPS},format=yuv420p[v]")
     a = (f"[{a_idx}:a:0]aresample={AUDIO_RATE}:async=1:first_pts=0,"
          f"aformat=sample_fmts=s16:channel_layouts=stereo[a]")
     return v + ";" + a
@@ -907,15 +902,15 @@ def run_benchmark(cfg):
 
 
 def run_preview(cfg):
-    """يسحب فريم واحد من البث ويطلع صور توضح الـ crop عشان تظبطه بالمللي."""
     if not cfg.tiktok_url and not cfg.test_source:
         sys.exit("لازم TIKTOK_USERNAME")
     out = "preview"
     os.makedirs(out, exist_ok=True)
     c = cfg.crop_d
+    cx, cy, cw, ch = _esc_ff(c["x"]), _esc_ff(c["y"]), _esc_ff(c["w"]), _esc_ff(c["h"])
     fg = (f"[0:v:0]split=3[f][b][c];"
-          f"[b]drawbox=x={c['x']}:y={c['y']}:w={c['w']}:h={c['h']}:color=red@0.95:t=5[bx];"
-          f"[c]crop=w={c['w']}:h={c['h']}:x={c['x']}:y={c['y']}[cr]")
+          f"[b]drawbox=x={cx}:y={cy}:w={cw}:h={ch}:color=red@0.95:t=5[bx];"
+          f"[c]crop=w={cw}:h={ch}:x={cx}:y={cy}[cr]")
     outs = ["-map", "[f]", "-frames:v", "1", "-update", "1", f"{out}/1_source_full.png",
             "-map", "[bx]", "-frames:v", "1", "-update", "1", f"{out}/2_source_with_crop_box.png",
             "-map", "[cr]", "-frames:v", "1", "-update", "1", f"{out}/3_cropped_result.png"]
