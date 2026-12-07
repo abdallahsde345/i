@@ -23,6 +23,11 @@ on:
         type: choice
         options: [4k60, 1440p60, 1080p60, 720p60]
         default: 4k60
+      quality:
+        description: "جودة المصدر من TikTok (auto = يختار h264_uhd / h264_hd تلقائياً)"
+        type: choice
+        options: [auto, h264_uhd, h264_hd, h264_sd, h264_ld]
+        default: auto
       video_bitrate_k:
         description: "Bitrate للفيديو بالكيلوبت (فاضي = الافتراضي: 4k60=20000 / 1440p=12000 / 1080p=8000)"
         type: string
@@ -61,6 +66,7 @@ jobs:
       PYTHONUNBUFFERED: "1"
       MODE: ${{ inputs.mode || 'stream' }}
       PROFILE: ${{ inputs.profile || '4k60' }}
+      QUALITY: ${{ inputs.quality || 'auto' }}
       TIKTOK_USERNAME: ${{ inputs.tiktok_username || secrets.TIKTOK_USERNAME }}
       STREAM_KEY: ${{ inputs.stream_key || secrets.STREAM_KEY }}
       VIDEO_BITRATE_K: ${{ inputs.video_bitrate_k }}
@@ -111,10 +117,11 @@ jobs:
           IN_BR: ${{ inputs.video_bitrate_k }}
           IN_CROP: ${{ inputs.crop }}
           IN_PROFILE: ${{ inputs.profile }}
+          IN_QUALITY: ${{ inputs.quality }}
           IN_LOGO: ${{ inputs.logo_path }}
           REF_NAME: ${{ github.ref_name }}
         run: |
-          args=(-f mode=stream -f "profile=$IN_PROFILE" -f auto_restart=true)
+          args=(-f mode=stream -f "profile=$IN_PROFILE" -f "quality=$IN_QUALITY" -f auto_restart=true)
           if [ -n "$IN_USER" ]; then args+=(-f "tiktok_username=$IN_USER"); fi
           if [ -n "$IN_KEY" ];  then args+=(-f "stream_key=$IN_KEY"); fi
           if [ -n "$IN_BR" ];   then args+=(-f "video_bitrate_k=$IN_BR"); fi
