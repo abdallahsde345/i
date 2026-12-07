@@ -33,15 +33,16 @@ FFPROBE = os.environ.get("FFPROBE", "ffprobe")
 
 PROFILES = {
     #            عرض   ارتفاع  bitrate(kbps)  level
-    "4k60":    {"w": 3840, "h": 2160, "vb": 36000, "level": "5.2"},
-    "1440p60": {"w": 2560, "h": 1440, "vb": 18000, "level": "5.1"},
-    "1080p60": {"w": 1920, "h": 1080, "vb": 9000,  "level": "4.2"},
-    "720p60":  {"w": 1280, "h": 720,  "vb": 5000,  "level": "4.2"},
+    "4k60":    {"w": 3840, "h": 2160, "vb": 38000, "level": "5.2"},
+    "1440p60": {"w": 2560, "h": 1440, "vb": 20000, "level": "5.1"},
+    "1080p60": {"w": 1920, "h": 1080, "vb": 10000, "level": "4.2"},
+    "720p60":  {"w": 1280, "h": 720,  "vb": 5500,  "level": "4.2"},
 }
 
+# سحب أعلى جودة أصلية من تيك توك بأعلى بت ريت أولاً
 QUALITY_PRIORITY = (
-    "h265_uhd_60",
     "h265_origin",
+    "h265_uhd_60",
     "h264_uhd",
     "h265_hd_60",
     "h265_hd",
@@ -59,14 +60,12 @@ QUALITY_PRIORITY = (
     "best",
 )
 
-# قص دقيق لمربع المتحدث الرئيسي بنسبة 16:9 بدون أي شريط أسود سفلي أو جيست:
-# - المصدر العرضي (1920x1080 أو 1280x720): يقص من y=0 حتى 52.6% من الارتفاع ويضبط العرض تلقائياً لنسبة 16:9 في المنتصف
-# - المصدر الطولي (1080x1920 أو 720x1280): يقص مربع المتحدث العلوي (y=14.8%..44.3%) بنسبة 16:9
+# قص محكم لمربع المتحدث الرئيسي بنسبة 16:9 بدون أي حواف سوداء يميناً أو أسفل
 DEFAULT_CROP = {
-    "x": "if(gt(ih,iw),trunc((iw-ih*0.295*16/9)/2/2)*2,trunc((iw-ih*0.526*16/9)/2/2)*2)",
-    "y": "if(gt(ih,iw),trunc(ih*0.148/2)*2,0)",
-    "w": "if(gt(ih,iw),trunc(ih*0.295*16/9/2)*2,trunc(ih*0.526*16/9/2)*2)",
-    "h": "if(gt(ih,iw),trunc(ih*0.295/2)*2,trunc(ih*0.526/2)*2)",
+    "x": "if(gt(ih,iw),trunc(iw*0.006/2)*2,trunc(iw*0.238/2)*2)",
+    "y": "if(gt(ih,iw),trunc(ih*0.152/2)*2,trunc(ih*0.004/2)*2)",
+    "w": "if(gt(ih,iw),trunc(iw*0.988/2)*2,trunc(ih*0.510*16/9/2)*2)",
+    "h": "if(gt(ih,iw),trunc(iw*0.988*9/16/2)*2,trunc(ih*0.510/2)*2)",
 }
 
 REDACT = []
@@ -258,7 +257,7 @@ def pipe_streamlink_to_ffmpeg(sl_fd, ff_stdin, stop_evt, closed_evt):
     adapter = FlvHevcAdapter()
     try:
         while not closed_evt.is_set() and not stop_evt.is_set():
-            chunk = sl_fd.read(65536)
+            chunk = sl_fd.read(131072)
             if not chunk:
                 break
             adapted = adapter.feed(chunk)
@@ -359,12 +358,12 @@ def parse_args():
     ap.add_argument("--intermediate", default=env("INTERMEDIATE", "960x540"))
     ap.add_argument("--preset", default=env("X264_PRESET", "ultrafast"))
     ap.add_argument("--tune", default=env("X264_TUNE", "zerolatency"))
-    ap.add_argument("--scale-flags", default=env("SCALE_FLAGS", "bilinear"))
+    ap.add_argument("--scale-flags", default=env("SCALE_FLAGS", "fast_bilinear"))
     ap.add_argument("--av-offset-ms", type=int, default=int(env("AV_OFFSET_MS", "0") or 0),
                     help="إزاحة الصوت بالمللي ثانية (+ لتأخير الصوت، - لتقديم الصوت)")
     ap.add_argument("--max-runtime-min", type=float, default=float(env("MAX_RUNTIME_MIN", "345")))
-    ap.add_argument("--prebuffer-sec", type=float, default=float(env("PREBUFFER_SEC", "1.0")))
-    ap.add_argument("--max-buffer-sec", type=float, default=float(env("MAX_BUFFER_SEC", "2.5")))
+    ap.add_argument("--prebuffer-sec", type=float, default=float(env("PREBUFFER_SEC", "1.2")))
+    ap.add_argument("--max-buffer-sec", type=float, default=float(env("MAX_BUFFER_SEC", "4.0")))
     ap.add_argument("--stall-timeout", type=float, default=float(env("STALL_TIMEOUT", "10")))
     ap.add_argument("--start-timeout", type=float, default=float(env("START_TIMEOUT", "45")))
     ap.add_argument("--write-stall", type=float, default=float(env("WRITE_STALL_SEC", "20")))
@@ -435,11 +434,12 @@ def prepare_logo(cfg):
 def build_pusher_cmd(cfg, vin, ain, out_args, logo_png):
     P = cfg.P
     W, H, vb = P["w"], P["h"], P["vb"]
-    min_vb = int(vb * 0.92)
+    min_vb = int(vb * 0.90)
     max_vb = int(vb * 1.12)
     margin = int(round(W * cfg.logo_margin_pct / 100.0))
     cmd = [FFMPEG, "-hide_banner", "-loglevel", "warning", "-nostdin",
-           "-nostats", "-progress", "pipe:1", "-stats_period", "2"]
+           "-nostats", "-progress", "pipe:1", "-stats_period", "2",
+           "-sws_flags", cfg.scale_flags]
     cmd += ["-thread_queue_size", "512"] + vin
     cmd += ["-thread_queue_size", "512"] + ain
     if logo_png:
@@ -447,17 +447,18 @@ def build_pusher_cmd(cfg, vin, ain, out_args, logo_png):
         fg = (f"[0:v]scale={W}:{H}:flags={cfg.scale_flags},setsar=1[bg];"
               f"[2:v]format=yuva420p[lg];"
               f"[bg][lg]overlay=x=main_w-overlay_w-{margin}:y={margin}:"
-              f"format=yuv420:eof_action=repeat,fps={FPS}[v]")
+              f"format=yuv420:eof_action=repeat[v]")
+        cmd += ["-filter_complex", fg, "-map", "[v]", "-map", "1:a"]
     else:
-        fg = f"[0:v]scale={W}:{H}:flags={cfg.scale_flags},setsar=1,fps={FPS}[v]"
-    cmd += ["-filter_complex", fg, "-map", "[v]", "-map", "1:a"]
-    # نعتمد على preset=ultrafast و tune=zerolatency الأصليين بدون إبطاء subme للحفاظ على سرعة > 1.2x عند 4K60
+        cmd += ["-vf", f"scale={W}:{H}:flags={cfg.scale_flags},setsar=1", "-map", "0:v", "-map", "1:a"]
+
     cmd += ["-c:v", "libx264", "-preset", cfg.preset, "-tune", cfg.tune,
             "-threads", "0",
+            "-x264-params", "sliced-threads=1:rc-lookahead=0:sync-lookahead=0:bframes=0:scenecut=0:aq-mode=0:deblock=0:0",
             "-level:v", P["level"], "-pix_fmt", "yuv420p",
             "-r", str(FPS), "-g", "120", "-keyint_min", "120", "-sc_threshold", "0", "-bf", "0",
             "-b:v", f"{vb}k", "-minrate", f"{min_vb}k", "-maxrate", f"{max_vb}k", "-bufsize", f"{vb * 2}k"]
-    cmd += ["-c:a", "aac", "-b:a", "160k", "-ar", str(AUDIO_RATE), "-ac", "2"]
+    cmd += ["-c:a", "aac", "-b:a", "192k", "-ar", str(AUDIO_RATE), "-ac", "2"]
     cmd += ["-max_muxing_queue_size", "4096"] + out_args
     return cmd
 
@@ -532,7 +533,7 @@ class Pusher(threading.Thread):
                "-framerate", str(FPS), "-i", f"pipe:{vr}"]
         ain = ["-probesize", "32", "-analyzeduration", "0",
                "-f", "s16le", "-ar", str(AUDIO_RATE), "-ac", "2", "-i", f"pipe:{ar}"]
-        out = ["-flvflags", "no_duration_filesize", "-f", "flv", cfg.dest]
+        out = ["-flvflags", "no_duration_filesize", "-rtmp_buffer", "1000", "-f", "flv", cfg.dest]
         cmd = build_pusher_cmd(cfg, vin, ain, out, self.logo)
         try:
             proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -584,7 +585,7 @@ class Hub:
         self.last = self.black
         self.started = False
         self.prebuf = max(1, int(cfg.prebuffer_sec * FPS))
-        self.max_frames = max(self.prebuf + 30, int(cfg.max_buffer_sec * FPS))
+        self.max_frames = max(self.prebuf + 60, int(cfg.max_buffer_sec * FPS))
         self.offset_ticks = int(round(cfg.av_offset_ms * FPS / 1000.0))
         self.ready = threading.Event()
         self.frames_in = 0
@@ -708,9 +709,8 @@ def resolve_ytdlp_cmd(cfg):
 
 def source_filtergraph(cfg, a_idx):
     c = cfg.crop_d
-    # توحيد نقطة البداية PTS-STARTPTS بين الصوت والصورة لمنع أي تأخير في التزامن
     v = (f"[0:v:0]crop=w={_esc_ff(c['w'])}:h={_esc_ff(c['h'])}:x={_esc_ff(c['x'])}:y={_esc_ff(c['y'])},"
-         f"scale={cfg.iw}:{cfg.ih}:flags=lanczos,unsharp=3:3:0.35:3:3:0.0,setsar=1,"
+         f"scale={cfg.iw}:{cfg.ih}:flags=bilinear,setsar=1,"
          f"fps={FPS},setpts=PTS-STARTPTS,format=yuv420p[v]")
     a = (f"[{a_idx}:a:0]asetpts=PTS-STARTPTS,aresample={AUDIO_RATE}:async=1:first_pts=0,"
          f"aformat=sample_fmts=s16:channel_layouts=stereo[a]")
@@ -804,14 +804,14 @@ class SourceFeeder(threading.Thread):
                     return 0
                 log("source", f"فتح جودة: {chosen_q}")
                 sl_fd = stream_obj.open()
-                pre = ["-i", "pipe:0"]
+                pre = ["-threads", "2", "-i", "pipe:0"]
                 stdin = subprocess.PIPE
             else:  # ytdlp
                 yt_cmd = resolve_ytdlp_cmd(cfg)
                 pull_proc = subprocess.Popen(yt_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                              start_new_session=True)
                 pump_lines(pull_proc.stderr, "yt-dlp")
-                pre = ["-i", "pipe:0"]
+                pre = ["-threads", "2", "-i", "pipe:0"]
                 stdin = pull_proc.stdout
 
             cmd = [FFMPEG, "-hide_banner", "-loglevel", "warning", "-nostdin",
