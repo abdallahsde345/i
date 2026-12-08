@@ -1,19 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-TikTok LIVE  ->  RTMP restream  (crop المتحدث الرئيسي + 4K60 + لوجو)  على GitHub Actions
-===========================================================================================
-معمارية "Zero Audio Drop" + 60 FPS ثابتة دائماً:
-
-  Stage A (SourceFeeder)   : streamlink / Web API / yt-dlp -> FlvHevcAdapter -> ffmpeg (decode + crop + scale إلى intermediate)
-                             يخرج rawvideo صغير (960x540 افتراضياً) + PCM في أنبوبين منفصلين.
-  Hub                      : الصوت = FIFO مستمر لا يُحذف منه شيء أبداً (ساعة المزامنة الرئيسية).
-                             الفيديو = حلقة فريمات؛ كل فريم مرتبط بموقعه الزمني في الصوت.
-  AudioWriter (60Hz)       : يكتب الصوت للـ pusher بإيقاع real-time ثابت، ويملأ الفراغ بصمت عند انقطاع المصدر.
-  VideoWriter (60Hz)       : يختار دائماً "الفريم المطابق لما يُسمع الآن" بإيقاع 60fps ثابت؛ لو الـ encoder
-                             تأخر لحظياً يتخطى فريمات الفيديو فقط — الصوت لا يتأثر نهائياً.
-  Pusher                   : ffmpeg واحد (scale -> overlay لوجو -> libx264 CFR 60fps -> AAC -> RTMP)
-                             مع Adaptive Downshift تلقائي بين بروفايلات 60fps فقط.
+TikTok LIVE (Landscape / LIVE Studio) -> RTMP restream (4K60 + لوجو + إغلاق تلقائي)
+======================================================================================
+- مصمم للبث العرضي (اللاب / TikTok LIVE Studio) سواء فردي أو جولة (كادرين جنب بعض بالعرض).
+- يجلب البث مباشرة بدون كوكيز تسجيل دخول عبر Streamlink + Webcast Room API + HTML State.
+- يغلق البث وينهى الـ Job تلقائياً بعد انتهاء اللايف على TikTok حتى يُغلق البث على YouTube تلقائياً.
 """
 import argparse
 import collections
@@ -33,9 +25,9 @@ import time
 import streamlink
 
 # ───────────────────────────── ثوابت ─────────────────────────────
-FPS = 60                                        # إيقاع المصدر والإخراج — ثابت 60fps دائماً
+FPS = 60
 AUDIO_RATE = 44100
-SPT = AUDIO_RATE // FPS                         # 735 عينة لكل فريم (44100/60 صحيح بالظبط)
+SPT = AUDIO_RATE // FPS                         # 735 عينة لكل فريم
 BPS = 4                                         # s16le ستيريو = 4 بايت/عينة
 AUDIO_TICK_BYTES = SPT * BPS                    # 2940
 SILENCE = bytes(AUDIO_TICK_BYTES)
@@ -47,9 +39,7 @@ FFMPEG = os.environ.get("FFMPEG", "ffmpeg")
 FFPROBE = os.environ.get("FFPROBE", "ffprobe")
 NICE = shutil.which("nice")
 
-# جميع البروفايلات 60 فريم/ثانية دائماً
 PROFILES = {
-    #            عرض   ارتفاع  fps  bitrate(kbps)  level
     "4k60":    {"w": 3840, "h": 2160, "fps": 60, "vb": 38000, "level": "5.2"},
     "1440p60": {"w": 2560, "h": 1440, "fps": 60, "vb": 20000, "level": "5.1"},
     "1080p60": {"w": 1920, "h": 1080, "fps": 60, "vb": 10000, "level": "4.2"},
@@ -58,7 +48,6 @@ PROFILES = {
 PROFILE_ORDER = ["4k60", "1440p60", "1080p60", "720p60"]
 DOWNSHIFT = {"4k60": "1440p60", "1440p60": "1080p60", "1080p60": "720p60"}
 
-# سحب أعلى جودة أصلية من تيك توك بأعلى بت ريت أولاً
 QUALITY_PRIORITY = (
     "h265_origin",
     "h265_uhd_60",
@@ -79,16 +68,13 @@ QUALITY_PRIORITY = (
     "best",
 )
 
-# قص محكم لمربع المتحدث الرئيسي بنسبة 16:9 حقيقية بدون أي حواف أو شريط أسود سفلي
-# يدعم:
-#   1. البث الفردي الطولي (ih > iw * 1.5)
-#   2. بث الجيست / الجولات الطولي (iw < ih <= iw * 1.5)
-#   3. البث العرضي من اللاب / TikTok LIVE Studio (iw >= ih) -> يأخذ الكادر العرضي الكامل 16:9
+# للبث العرضي (اللاب / LIVE Studio): يأخذ الكادر العرضي الكامل 16:9 دائماً (سواء فردي أو جولة بكادرين جنب بعض)
+# ولو دخل فريم طولي لأي سبب يقص 16:9 من المنتصف بدون مطّ
 DEFAULT_CROP = {
-    "x": "if(gt(ih,iw),0,trunc((iw-min(iw,ih*16/9))/2/2)*2)",
-    "y": "if(gt(ih,iw),if(gt(ih,iw*1.5),trunc(ih*0.22/2)*2,trunc(ih*0.008/2)*2),trunc((ih-min(ih,iw*9/16))/2/2)*2)",
-    "w": "if(gt(ih,iw),trunc(iw/2)*2,trunc(min(iw,ih*16/9)/2)*2)",
-    "h": "if(gt(ih,iw),trunc((iw*9/16+1)/2)*2,trunc(min(ih,iw*9/16)/2)*2)",
+    "x": "if(gte(iw,ih),trunc((iw-min(iw,ih*16/9))/2/2)*2,0)",
+    "y": "if(gte(iw,ih),trunc((ih-min(ih,iw*9/16))/2/2)*2,trunc((ih-iw*9/16)/2/2)*2)",
+    "w": "if(gte(iw,ih),trunc(min(iw,ih*16/9)/2)*2,trunc(iw/2)*2)",
+    "h": "if(gte(iw,ih),trunc(min(ih,iw*9/16)/2)*2,trunc((iw*9/16+1)/2)*2)",
 }
 
 REDACT = []
@@ -119,7 +105,6 @@ def _pipe_max():
 
 
 def bigger_pipe(fd, size=1 << 20):
-    """F_SETPIPE_SZ: الحد الأقصى للمستخدم العادي = pipe-max-size (1MB افتراضياً)."""
     size = min(size, _pipe_max())
     try:
         fcntl.fcntl(fd, F_SETPIPE_SZ, size)
@@ -322,6 +307,8 @@ def make_sl_session(extra_args=""):
                     "Chrome/131.0.0.0 Safari/537.36"
                 ),
                 "Referer": "https://www.tiktok.com/",
+                "Origin": "https://www.tiktok.com",
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                 "Accept-Language": "en-US,en;q=0.9,ar;q=0.8",
             },
         )
@@ -367,12 +354,29 @@ def _parse_stream_data_urls(stream_data_raw):
     return out
 
 
+def _find_stream_urls_in_obj(obj):
+    stack = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            if cur.get("status") == 4:
+                continue
+            if "stream_data" in cur and cur["stream_data"]:
+                urls = _parse_stream_data_urls(cur["stream_data"])
+                if urls:
+                    return urls
+            stack.extend(cur.values())
+        elif isinstance(cur, list):
+            stack.extend(cur)
+    return {}
+
+
 def fetch_tiktok_direct_streams(session, tiktok_url):
     """
     يسحب روابط البث المباشر من TikTok بدون كوكيز تسجيل دخول عبر 3 مسارات:
-      1. كوكي ttwid تلقائي من الصفحة الرئيسية.
-      2. Webcast Room API (/api-live/user/room/) لتجاوز كاش صفحة /live.
-      3. استخراج SIGI_STATE / __UNIVERSAL_DATA_FOR_REHYDRATION__ من صفحة /@user/live.
+      1. كوكي ttwid العام من الصفحة الرئيسية.
+      2. Webcast Room API (/api-live/user/room/) عبر www و webcast.
+      3. استخراج JSON المدمج في صفحة /@username/live أو البروفايل.
     """
     username = _extract_username(tiktok_url)
     if not username:
@@ -384,12 +388,12 @@ def fetch_tiktok_direct_streams(session, tiktok_url):
     except Exception:
         pass
 
-    # المسار الأول: Webcast Room API (يدعم بث الموبايل والجيست واللاب / LIVE Studio)
+    # المسار الأول: Webcast Room API
     for host in ("https://www.tiktok.com", "https://webcast.tiktok.com"):
         try:
             api_url = (
                 f"{host}/api-live/user/room/?aid=1988&uniqueId={username}"
-                f"&sourceType=54&msToken=&X-Bogus="
+                f"&sourceType=54"
             )
             r = session.http.get(api_url, timeout=8)
             if r.status_code == 200 and r.text.strip().startswith("{"):
@@ -403,31 +407,24 @@ def fetch_tiktok_direct_streams(session, tiktok_url):
         except Exception:
             pass
 
-    # المسار الثاني: استخراج JSON المدمج في صفحة /@username/live مباشرة
+    # المسار الثاني: صفحة /@username/live مباشرة
     try:
         live_page = f"https://www.tiktok.com/@{username}/live"
         r = session.http.get(live_page, timeout=10)
         if r.status_code == 200:
             html = r.text
-            m = re.search(
+            for m in re.finditer(
                 r'<script[^>]+id="(?:__UNIVERSAL_DATA_FOR_REHYDRATION__|SIGI_STATE)"[^>]*>(.*?)</script>',
                 html,
                 re.DOTALL,
-            )
-            if m:
-                blob = json.loads(m.group(1))
-                # البحث عن stream_data داخل الهيكل
-                stack = [blob]
-                while stack:
-                    cur = stack.pop()
-                    if isinstance(cur, dict):
-                        if "stream_data" in cur and cur["stream_data"]:
-                            urls = _parse_stream_data_urls(cur["stream_data"])
-                            if urls:
-                                return urls
-                        stack.extend(cur.values())
-                    elif isinstance(cur, list):
-                        stack.extend(cur)
+            ):
+                try:
+                    blob = json.loads(m.group(1))
+                    urls = _find_stream_urls_in_obj(blob)
+                    if urls:
+                        return urls
+                except Exception:
+                    pass
     except Exception:
         pass
 
@@ -466,7 +463,7 @@ def profile_params(cfg, name):
 
 
 def parse_args():
-    ap = argparse.ArgumentParser(description="TikTok LIVE -> RTMP relay (crop + 4K60 + logo)")
+    ap = argparse.ArgumentParser(description="TikTok LIVE (Landscape) -> RTMP relay (4K60 + logo)")
     ap.add_argument("--mode", default=env("MODE", "stream"), choices=["stream", "preview", "benchmark"])
     ap.add_argument("--tiktok-username", default=env("TIKTOK_USERNAME"))
     ap.add_argument("--tiktok-url", default=env("TIKTOK_URL"))
@@ -481,37 +478,33 @@ def parse_args():
     ap.add_argument("--logo-margin-pct", type=float, default=float(env("LOGO_MARGIN_PCT", "1.5")))
     ap.add_argument("--intermediate", default=env("INTERMEDIATE", "960x540"))
     ap.add_argument("--preset", default=env("X264_PRESET", "ultrafast"))
-    ap.add_argument("--tune", default=env("X264_TUNE", ""),
-                    help="فاضي افتراضياً: zerolatency بيفرض sliced-threads (أقل كفاءة على الأنوية المتعددة)")
+    ap.add_argument("--tune", default=env("X264_TUNE", ""))
     ap.add_argument("--x264-sliced", action="store_true", default=env("X264_SLICED", "0") == "1")
     ap.add_argument("--x264-threads", type=int, default=int(env("X264_THREADS", "0") or 0))
     ap.add_argument("--x264-extra", default=env("X264_EXTRA"))
     ap.add_argument("--filter-threads", type=int,
                     default=int(env("FILTER_THREADS", str(max(1, min(4, os.cpu_count() or 4))))))
     ap.add_argument("--src-threads", type=int, default=int(env("SRC_THREADS", "2")))
-    ap.add_argument("--push-nice", type=int, default=int(env("PUSH_NICE", "5")),
-                    help="أولوية الـ pusher أقل من المصدر/الصوت: لو المعالج زحمة يتأخر الفيديو الأول مش الصوت")
+    ap.add_argument("--push-nice", type=int, default=int(env("PUSH_NICE", "5")))
     ap.add_argument("--scale-flags", default=env("SCALE_FLAGS", "fast_bilinear"))
-    ap.add_argument("--av-offset-ms", type=int, default=int(env("AV_OFFSET_MS", "0") or 0),
-                    help="إزاحة الصوت بالمللي ثانية (+ لتأخير الصوت، - لتقديم الصوت)")
+    ap.add_argument("--av-offset-ms", type=int, default=int(env("AV_OFFSET_MS", "0") or 0))
     ap.add_argument("--max-runtime-min", type=float, default=float(env("MAX_RUNTIME_MIN", "345")))
     ap.add_argument("--prebuffer-sec", type=float, default=float(env("PREBUFFER_SEC", "1.2")))
     ap.add_argument("--max-buffer-sec", type=float, default=float(env("MAX_BUFFER_SEC", "6.0")))
     ap.add_argument("--stall-timeout", type=float, default=float(env("STALL_TIMEOUT", "10")))
     ap.add_argument("--start-timeout", type=float, default=float(env("START_TIMEOUT", "45")))
     ap.add_argument("--write-stall", type=float, default=float(env("WRITE_STALL_SEC", "20")))
-    ap.add_argument("--offline-exit-min", type=float, default=float(env("OFFLINE_EXIT_MIN", "0")))
+    # إغلاق تلقائي بعد انتهاء اللايف بـ 2 دقيقة افتراضياً حتى يغلق يوتيوب البث تلقائياً
+    ap.add_argument("--offline-exit-min", type=float, default=float(env("OFFLINE_EXIT_MIN", "2")))
     ap.add_argument("--no-wait-source", action="store_true", default=env("WAIT_FOR_SOURCE", "1") == "0")
     ap.add_argument("--no-ytdlp-fallback", action="store_true", default=env("YTDLP_FALLBACK", "1") == "0")
     ap.add_argument("--streamlink-args", default=env("STREAMLINK_EXTRA_ARGS"))
     ap.add_argument("--test-source", default=env("TEST_SOURCE"))
-    # Adaptive Downshift (بين بروفايلات 60fps فقط)
     ap.add_argument("--no-adaptive", action="store_true",
                     default=env("ADAPTIVE_DOWNSHIFT", "1").lower() in ("0", "false", "off", "no"))
     ap.add_argument("--downshift-speed", type=float, default=float(env("DOWNSHIFT_SPEED", "0.96")))
     ap.add_argument("--downshift-sec", type=float, default=float(env("DOWNSHIFT_SEC", "15")))
     ap.add_argument("--downshift-grace", type=float, default=float(env("DOWNSHIFT_GRACE_SEC", "12")))
-    # اختيار البروفايل التلقائي + البنشمارك
     ap.add_argument("--auto-min-speed", type=float, default=float(env("AUTO_MIN_SPEED", "1.2")))
     ap.add_argument("--auto-bench-sec", type=int, default=int(env("AUTO_BENCH_SEC", "8")))
     ap.add_argument("--bench-sec", type=int, default=int(env("BENCH_SEC", "45")))
@@ -634,8 +627,6 @@ def parse_progress_line(line, store):
 
 
 class Pusher(threading.Thread):
-    """ffmpeg الدفع. الكتابة بتتم من AudioWriter و VideoWriter (خيطين منفصلين) عبر write_audio/write_video."""
-
     def __init__(self, cfg, stop, profile):
         super().__init__(name="pusher", daemon=True)
         self.cfg, self.stop_evt = cfg, stop
@@ -1330,7 +1321,7 @@ def run_stream(cfg):
     t_start = time.monotonic()
     deadline = t_start + cfg.max_runtime_min * 60
     log("main", f"بدء — profile={push.profile} (60fps ثابت) crop={cfg.crop_d} intermediate={cfg.iw}x{cfg.ih} "
-                f"adaptive={'off' if cfg.no_adaptive else 'on'}")
+                f"adaptive={'off' if cfg.no_adaptive else 'on'} offline_exit={cfg.offline_exit_min}m")
     src.start()
 
     if not cfg.no_wait_source:
@@ -1366,7 +1357,7 @@ def run_stream(cfg):
             break
         if cfg.offline_exit_min > 0 and hub.frames_in > 0 and hub.last_in and \
                 now - hub.last_in > cfg.offline_exit_min * 60:
-            log("main", f"المصدر فصل أكتر من {cfg.offline_exit_min:.0f} دقيقة — إنهاء")
+            log("main", f"المصدر فصل أكتر من {cfg.offline_exit_min:.0f} دقيقة — إنهاء تلقائي لإغلاق يوتيوب")
             break
         stop.wait(0.5)
 
