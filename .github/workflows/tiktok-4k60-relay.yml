@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "stream = بث حقيقي | preview = صور الـ crop واللوجو | benchmark = اختبار قدرة المعالج"
+        description: "stream = بث حقيقي | preview = صور الـ crop واللوجو | benchmark = اختبار قدرة المعالج لكل البروفايلات"
         type: choice
         options: [stream, preview, benchmark]
         default: stream
@@ -19,17 +19,21 @@ on:
         required: false
         default: ""
       profile:
-        description: "جودة الإخراج (4k60 = المطلوب)"
+        description: "جودة الإخراج (auto = أعلى بروفايل يحقق speed >= 1.2x على الـ runner ده، بيتحدد في أول ~30 ثانية)"
         type: choice
-        options: [4k60, 1440p60, 1080p60, 720p60]
-        default: 4k60
+        options: [auto, 4k60, 4k30, 1440p60, 1080p60, 720p60]
+        default: auto
+      adaptive_downshift:
+        description: "Adaptive Downshift: لو الـ encoder ما لحقش (eff_speed < 0.96 لمدة 15 ثانية) ينزل تلقائياً للبروفايل الأقل"
+        type: boolean
+        default: true
       quality:
-        description: "جودة المصدر من TikTok (auto = يختار h264_uhd / h264_hd تلقائياً)"
+        description: "جودة المصدر من TikTok (auto = h265_origin أولاً ثم الباقي حسب الترتيب)"
         type: choice
         options: [auto, h264_uhd, h264_hd, h264_sd, h264_ld]
         default: auto
       video_bitrate_k:
-        description: "Bitrate للفيديو بالكيلوبت (فاضي = الافتراضي: 4k60=20000 / 1440p=12000 / 1080p=8000)"
+        description: "Bitrate للفيديو بالكيلوبت للبروفايل المختار فقط (فاضي = الافتراضي: 4k60=38000 / 4k30=22000 / 1440p60=20000 / 1080p60=10000 / 720p60=5500)"
         type: string
         required: false
         default: ""
@@ -65,7 +69,8 @@ jobs:
     env:
       PYTHONUNBUFFERED: "1"
       MODE: ${{ inputs.mode || 'stream' }}
-      PROFILE: ${{ inputs.profile || '4k60' }}
+      PROFILE: ${{ inputs.profile || 'auto' }}
+      ADAPTIVE_DOWNSHIFT: ${{ inputs.adaptive_downshift == false && 'false' || 'true' }}
       QUALITY: ${{ inputs.quality || 'auto' }}
       TIKTOK_USERNAME: ${{ inputs.tiktok_username || secrets.TIKTOK_USERNAME }}
       STREAM_KEY: ${{ inputs.stream_key || secrets.STREAM_KEY }}
@@ -74,6 +79,13 @@ jobs:
       LOGO_PATH: ${{ inputs.logo_path || 'assets/logo.png' }}
       STREAMLINK_EXTRA_ARGS: ${{ secrets.STREAMLINK_EXTRA_ARGS }}   # اختياري: --http-proxy ... / --http-cookie ...
       MAX_RUNTIME_MIN: "345"       # بيقفل بشكل منظم قبل حد الـ 6 ساعات
+      # ── ضبط الأداء (اختياري، القيم دي هي الافتراضية) ──
+      FILTER_THREADS: "4"          # -filter_threads / -filter_complex_threads
+      X264_SLICED: "0"             # 0 = frame-threads (أعلى إنتاجية على 4 أنوية) | 1 = sliced-threads
+      PUSH_NICE: "5"               # الـ pusher أقل أولوية من المصدر/الصوت: لو الـ CPU زحمة يتأخر الفيديو الأول
+      AUTO_MIN_SPEED: "1.2"        # أقل speed مطلوب في اختيار auto
+      DOWNSHIFT_SPEED: "0.96"
+      DOWNSHIFT_SEC: "15"
 
     steps:
       - uses: actions/checkout@v4
@@ -117,11 +129,15 @@ jobs:
           IN_BR: ${{ inputs.video_bitrate_k }}
           IN_CROP: ${{ inputs.crop }}
           IN_PROFILE: ${{ inputs.profile }}
+          FINAL_PROFILE: ${{ steps.relay.outputs.final_profile }}   # آخر بروفايل ثبت عليه البث (بعد أي downshift)
+          IN_ADAPTIVE: ${{ inputs.adaptive_downshift }}
           IN_QUALITY: ${{ inputs.quality }}
           IN_LOGO: ${{ inputs.logo_path }}
           REF_NAME: ${{ github.ref_name }}
         run: |
-          args=(-f mode=stream -f "profile=$IN_PROFILE" -f "quality=$IN_QUALITY" -f auto_restart=true)
+          profile="${FINAL_PROFILE:-${IN_PROFILE:-auto}}"
+          args=(-f mode=stream -f "profile=$profile" -f "quality=${IN_QUALITY:-auto}" -f auto_restart=true)
+          if [ "$IN_ADAPTIVE" = "false" ]; then args+=(-f adaptive_downshift=false); fi
           if [ -n "$IN_USER" ]; then args+=(-f "tiktok_username=$IN_USER"); fi
           if [ -n "$IN_KEY" ];  then args+=(-f "stream_key=$IN_KEY"); fi
           if [ -n "$IN_BR" ];   then args+=(-f "video_bitrate_k=$IN_BR"); fi
