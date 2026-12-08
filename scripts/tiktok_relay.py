@@ -5,7 +5,7 @@ TikTok LIVE  ->  RTMP restream  (crop المتحدث الرئيسي + 4K60 + ل�
 ===========================================================================================
 معمارية "Zero Audio Drop" + 60 FPS ثابتة دائماً:
 
-  Stage A (SourceFeeder)   : streamlink -> FlvHevcAdapter -> ffmpeg (decode + crop + scale إلى intermediate)
+  Stage A (SourceFeeder)   : streamlink / Web API / yt-dlp -> FlvHevcAdapter -> ffmpeg (decode + crop + scale إلى intermediate)
                              يخرج rawvideo صغير (960x540 افتراضياً) + PCM في أنبوبين منفصلين.
   Hub                      : الصوت = FIFO مستمر لا يُحذف منه شيء أبداً (ساعة المزامنة الرئيسية).
                              الفيديو = حلقة فريمات؛ كل فريم مرتبط بموقعه الزمني في الصوت.
@@ -18,8 +18,10 @@ TikTok LIVE  ->  RTMP restream  (crop المتحدث الرئيسي + 4K60 + ل�
 import argparse
 import collections
 import fcntl
+import json
 import math
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -78,11 +80,15 @@ QUALITY_PRIORITY = (
 )
 
 # قص محكم لمربع المتحدث الرئيسي بنسبة 16:9 حقيقية بدون أي حواف أو شريط أسود سفلي
+# يدعم:
+#   1. البث الفردي الطولي (ih > iw * 1.5)
+#   2. بث الجيست / الجولات الطولي (iw < ih <= iw * 1.5)
+#   3. البث العرضي من اللاب / TikTok LIVE Studio (iw >= ih) -> يأخذ الكادر العرضي الكامل 16:9
 DEFAULT_CROP = {
-    "x": "if(gt(ih,iw),0,trunc(iw*0.238/2)*2)",
-    "y": "if(gt(ih,iw),if(gt(ih,iw*1.5),trunc(ih*0.22/2)*2,trunc(ih*0.012/2)*2),trunc(ih*0.004/2)*2)",
-    "w": "if(gt(ih,iw),trunc(iw/2)*2,trunc(ih*0.510*16/9/2)*2)",
-    "h": "if(gt(ih,iw),trunc((iw*9/16+1)/2)*2,trunc(ih*0.510/2)*2)",
+    "x": "if(gt(ih,iw),0,trunc((iw-min(iw,ih*16/9))/2/2)*2)",
+    "y": "if(gt(ih,iw),if(gt(ih,iw*1.5),trunc(ih*0.22/2)*2,trunc(ih*0.008/2)*2),trunc((ih-min(ih,iw*9/16))/2/2)*2)",
+    "w": "if(gt(ih,iw),trunc(iw/2)*2,trunc(min(iw,ih*16/9)/2)*2)",
+    "h": "if(gt(ih,iw),trunc((iw*9/16+1)/2)*2,trunc(min(ih,iw*9/16)/2)*2)",
 }
 
 REDACT = []
@@ -301,7 +307,7 @@ def pipe_streamlink_to_ffmpeg(sl_fd, ff_stdin, stop_evt, closed_evt):
             pass
 
 
-# ───────────────────────────── Streamlink Session ─────────────────────────────
+# ───────────────────────────── Streamlink Session + سحب مباشر بدون كوكيز ─────────────────────────────
 def make_sl_session(extra_args=""):
     session = streamlink.Streamlink()
     try:
@@ -316,6 +322,7 @@ def make_sl_session(extra_args=""):
                     "Chrome/131.0.0.0 Safari/537.36"
                 ),
                 "Referer": "https://www.tiktok.com/",
+                "Accept-Language": "en-US,en;q=0.9,ar;q=0.8",
             },
         )
         if extra_args:
@@ -329,21 +336,102 @@ def make_sl_session(extra_args=""):
                 elif tok.startswith("--http-proxy="):
                     session.set_option("http-proxy", tok.split("=", 1)[1])
                     i += 1
-                elif tok == "--http-cookie" and i + 1 < len(tokens):
-                    k, _, v = tokens[i + 1].partition("=")
-                    if k:
-                        session.http.cookies.set(k, v)
-                    i += 2
-                elif tok.startswith("--http-cookie="):
-                    k, _, v = tok.split("=", 1)[1].partition("=")
-                    if k:
-                        session.http.cookies.set(k, v)
-                    i += 1
                 else:
                     i += 1
     except Exception as exc:
         log("streamlink", f"تحذير إعدادات الجلسة: {exc}")
     return session
+
+
+def _extract_username(tiktok_url):
+    u = (tiktok_url or "").strip().split("?")[0].rstrip("/")
+    if u.lower().endswith("/live"):
+        u = u[:-5]
+    return u.split("@")[-1].split("/")[-1].strip()
+
+
+def _parse_stream_data_urls(stream_data_raw):
+    if not stream_data_raw:
+        return {}
+    sd = json.loads(stream_data_raw) if isinstance(stream_data_raw, str) else stream_data_raw
+    qualities = sd.get("data") or {}
+    out = {}
+    for q_name, q_obj in qualities.items():
+        main = (q_obj or {}).get("main") or {}
+        flv_url = main.get("flv")
+        hls_url = main.get("hls")
+        if flv_url:
+            out[q_name] = flv_url
+        elif hls_url:
+            out[q_name] = hls_url
+    return out
+
+
+def fetch_tiktok_direct_streams(session, tiktok_url):
+    """
+    يسحب روابط البث المباشر من TikTok بدون كوكيز تسجيل دخول عبر 3 مسارات:
+      1. كوكي ttwid تلقائي من الصفحة الرئيسية.
+      2. Webcast Room API (/api-live/user/room/) لتجاوز كاش صفحة /live.
+      3. استخراج SIGI_STATE / __UNIVERSAL_DATA_FOR_REHYDRATION__ من صفحة /@user/live.
+    """
+    username = _extract_username(tiktok_url)
+    if not username:
+        return {}
+
+    try:
+        if not session.http.cookies.get("ttwid"):
+            session.http.get("https://www.tiktok.com/", timeout=8)
+    except Exception:
+        pass
+
+    # المسار الأول: Webcast Room API (يدعم بث الموبايل والجيست واللاب / LIVE Studio)
+    for host in ("https://www.tiktok.com", "https://webcast.tiktok.com"):
+        try:
+            api_url = (
+                f"{host}/api-live/user/room/?aid=1988&uniqueId={username}"
+                f"&sourceType=54&msToken=&X-Bogus="
+            )
+            r = session.http.get(api_url, timeout=8)
+            if r.status_code == 200 and r.text.strip().startswith("{"):
+                data = r.json()
+                live_room = (data.get("data") or {}).get("liveRoom") or {}
+                if live_room.get("status") == 2:
+                    raw = ((live_room.get("streamData") or {}).get("pull_data") or {}).get("stream_data")
+                    urls = _parse_stream_data_urls(raw)
+                    if urls:
+                        return urls
+        except Exception:
+            pass
+
+    # المسار الثاني: استخراج JSON المدمج في صفحة /@username/live مباشرة
+    try:
+        live_page = f"https://www.tiktok.com/@{username}/live"
+        r = session.http.get(live_page, timeout=10)
+        if r.status_code == 200:
+            html = r.text
+            m = re.search(
+                r'<script[^>]+id="(?:__UNIVERSAL_DATA_FOR_REHYDRATION__|SIGI_STATE)"[^>]*>(.*?)</script>',
+                html,
+                re.DOTALL,
+            )
+            if m:
+                blob = json.loads(m.group(1))
+                # البحث عن stream_data داخل الهيكل
+                stack = [blob]
+                while stack:
+                    cur = stack.pop()
+                    if isinstance(cur, dict):
+                        if "stream_data" in cur and cur["stream_data"]:
+                            urls = _parse_stream_data_urls(cur["stream_data"])
+                            if urls:
+                                return urls
+                        stack.extend(cur.values())
+                    elif isinstance(cur, list):
+                        stack.extend(cur)
+    except Exception:
+        pass
+
+    return {}
 
 
 def select_tiktok_stream(streams, bad_qualities, preferred=""):
@@ -451,10 +539,7 @@ def parse_args():
     a.crop_d = crop
 
     if not a.tiktok_url and a.tiktok_username:
-        u = a.tiktok_username.strip().split("?")[0].rstrip("/")
-        if u.lower().endswith("/live"):
-            u = u[:-5]
-        u = u.split("@")[-1].split("/")[-1]
+        u = _extract_username(a.tiktok_username)
         a.tiktok_url = f"https://www.tiktok.com/@{u}/live"
 
     key = a.stream_key
@@ -522,7 +607,6 @@ def build_pusher_cmd(cfg, P, vin, ain, out_args, logo_png):
         cmd += ["-threads", str(cfg.x264_threads)]
     cmd += ["-x264-params", x264_params(cfg),
             "-level:v", P["level"], "-pix_fmt", "yuv420p",
-            # cfr + r=60: يضمن إرسال 60.00fps منتظمة ليوتيوب لتفعيل 2160p60 دائماً
             "-fps_mode:v", "cfr", "-r", str(fps),
             "-g", str(fps * 2), "-keyint_min", str(fps * 2), "-sc_threshold", "0", "-bf", "0",
             "-force_key_frames", "expr:gte(t,n_forced*2)",
@@ -563,7 +647,7 @@ class Pusher(threading.Thread):
         self.alock = threading.Lock()
         self.vfd = self.afd = None
         self.vw_started = self.aw_started = None
-        self.gate = threading.Event()   # يتفتح لما أول فريم فيديو يتقبل: ساعتا الصوت والفيديو بيبدأوا معاً
+        self.gate = threading.Event()
         self.restarts = 0
         self.downshifts = 0
         self.v_sent = 0
@@ -641,7 +725,6 @@ class Pusher(threading.Thread):
         ar, aw = os.pipe()
         bigger_pipe(vr, 1 << 20)
         bigger_pipe(aw, 1 << 20)
-        # thread_queue_size=120 (~2s من فريمات 960x540) لمنع سقوط فريمات أثناء مصافحة RTMP الأولى
         vin = ["-thread_queue_size", "120", "-probesize", "32", "-analyzeduration", "0",
                "-f", "rawvideo", "-pix_fmt", "yuv420p", "-video_size", f"{cfg.iw}x{cfg.ih}",
                "-framerate", str(P["fps"]), "-i", f"pipe:{vr}"]
@@ -739,12 +822,6 @@ class Pusher(threading.Thread):
 
 # ───────────────────────────── الـ Hub: الصوت = ساعة المزامنة، الفيديو يتبعه ─────────────────────────────
 class Hub:
-    """
-    الصوت: bytearray مستمر (FIFO) — الاستهلاك الوحيد منه هو AudioWriter بإيقاع real-time، ومفيش أي مسار بيحذف
-           منه بسبب بطء الفيديو.
-    الفيديو: كل فريم له موقع = موقع عيّنة الصوت المقابلة له؛ الفريم المعروض = أحدث فريم موقعه <= موقع التشغيل الحالي.
-    """
-
     def __init__(self, cfg):
         self.lock = threading.Lock()
         ysz = cfg.iw * cfg.ih
@@ -874,8 +951,6 @@ def read_audio(fd, hub):
 
 
 class AudioWriter(threading.Thread):
-    """يكتب الصوت بإيقاع real-time ثابت (60 tick/s)."""
-
     def __init__(self, hub, pusher, stop):
         super().__init__(name="audio-writer", daemon=True)
         self.hub, self.pusher, self.stop_evt = hub, pusher, stop
@@ -895,8 +970,6 @@ class AudioWriter(threading.Thread):
 
 
 class VideoWriter(threading.Thread):
-    """يكتب الفيديو بإيقاع 60fps ثابت دائماً."""
-
     def __init__(self, hub, pusher, stop):
         super().__init__(name="video-writer", daemon=True)
         self.hub, self.pusher, self.stop_evt = hub, pusher, stop
@@ -919,7 +992,7 @@ class VideoWriter(threading.Thread):
 
 # ───────────────────────────── Stage A: مصدر TikTok ─────────────────────────────
 def resolve_ytdlp_cmd(cfg):
-    return [
+    cmd = [
         sys.executable, "-m", "yt_dlp",
         "--no-warnings", "--no-part",
         "--add-header", "Referer:https://www.tiktok.com/",
@@ -928,10 +1001,22 @@ def resolve_ytdlp_cmd(cfg):
             "AppleWebKit/537.36 (KHTML, like Gecko) "
             "Chrome/131.0.0.0 Safari/537.36"
         ),
-        "-f", "b/best",
-        "-o", "-",
-        cfg.tiktok_url,
     ]
+    if cfg.streamlink_args:
+        tokens = shlex.split(cfg.streamlink_args)
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok == "--http-proxy" and i + 1 < len(tokens):
+                cmd += ["--proxy", tokens[i + 1]]
+                i += 2
+            elif tok.startswith("--http-proxy="):
+                cmd += ["--proxy", tok.split("=", 1)[1]]
+                i += 1
+            else:
+                i += 1
+    cmd += ["-f", "b/best", "-o", "-", cfg.tiktok_url]
+    return cmd
 
 
 def source_filtergraph(cfg, a_idx):
@@ -1017,20 +1102,34 @@ class SourceFeeder(threading.Thread):
             elif mode == "streamlink":
                 sess = self._get_session()
                 streams = sess.streams(cfg.tiktok_url)
-                if not streams:
-                    log("source", "البث غير متاح حالياً على TikTok (offline أو جاري الانتظار)")
-                    close_fd(vr)
-                    close_fd(ar)
-                    return 0
-                log("source", f"الجودات المتاحة: {', '.join(sorted(streams.keys()))}")
-                chosen_q, stream_obj = select_tiktok_stream(streams, self.bad_qualities, cfg.quality)
-                if stream_obj is None:
-                    log("source", "لم يتم العثور على جودة مناسبة")
-                    close_fd(vr)
-                    close_fd(ar)
-                    return 0
-                log("source", f"فتح جودة: {chosen_q}")
-                sl_fd = stream_obj.open()
+                if streams:
+                    log("source", f"الجودات المتاحة: {', '.join(sorted(streams.keys()))}")
+                    chosen_q, stream_obj = select_tiktok_stream(streams, self.bad_qualities, cfg.quality)
+                    if stream_obj is None:
+                        log("source", "لم يتم العثور على جودة مناسبة")
+                        close_fd(vr)
+                        close_fd(ar)
+                        return 0
+                    log("source", f"فتح جودة: {chosen_q}")
+                    sl_fd = stream_obj.open()
+                else:
+                    direct_map = fetch_tiktok_direct_streams(sess, cfg.tiktok_url)
+                    if not direct_map:
+                        log("source", "البث غير متاح حالياً على TikTok (offline أو جاري الانتظار)")
+                        close_fd(vr)
+                        close_fd(ar)
+                        return 0
+                    log("source", f"الجودات المتاحة (Web API): {', '.join(sorted(direct_map.keys()))}")
+                    chosen_q, direct_url = select_tiktok_stream(direct_map, self.bad_qualities, cfg.quality)
+                    if not direct_url:
+                        close_fd(vr)
+                        close_fd(ar)
+                        return 0
+                    log("source", f"فتح جودة مباشرة: {chosen_q}")
+                    resp = sess.http.get(direct_url, stream=True, timeout=15)
+                    resp.raise_for_status()
+                    resp.raw.decode_content = True
+                    sl_fd = resp.raw
                 pre = ["-threads", str(cfg.src_threads), "-i", "pipe:0"]
                 stdin = subprocess.PIPE
             else:  # ytdlp
@@ -1038,8 +1137,9 @@ class SourceFeeder(threading.Thread):
                 pull_proc = subprocess.Popen(yt_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                              start_new_session=True)
                 pump_lines(pull_proc.stderr, "yt-dlp")
+                sl_fd = pull_proc.stdout
                 pre = ["-threads", str(cfg.src_threads), "-i", "pipe:0"]
-                stdin = pull_proc.stdout
+                stdin = subprocess.PIPE
 
             cmd = [FFMPEG, "-hide_banner", "-loglevel", "warning", "-nostdin",
                    "-fflags", "+genpts+discardcorrupt",
@@ -1064,8 +1164,6 @@ class SourceFeeder(threading.Thread):
         finally:
             close_fd(vw)
             close_fd(aw)
-            if pull_proc is not None and pull_proc.stdout is not None:
-                pull_proc.stdout.close()
 
         if sl_fd is not None and ff.stdin is not None:
             threading.Thread(
@@ -1304,16 +1402,24 @@ def run_preview(cfg):
     else:
         sess = make_sl_session(cfg.streamlink_args)
         streams = sess.streams(cfg.tiktok_url)
-        if not streams:
+        direct_map = {} if streams else fetch_tiktok_direct_streams(sess, cfg.tiktok_url)
+        available = streams if streams else direct_map
+        if not available:
             sys.exit("البث غير متاح حالياً على TikTok")
-        log("preview", f"الجودات المتاحة: {', '.join(sorted(streams.keys()))}")
+        log("preview", f"الجودات المتاحة: {', '.join(sorted(available.keys()))}")
         bad = set()
         while True:
-            chosen_q, stream_obj = select_tiktok_stream(streams, bad, cfg.quality)
-            if stream_obj is None:
+            chosen_q, target = select_tiktok_stream(available, bad, cfg.quality)
+            if target is None:
                 break
             log("preview", f"تجربة جودة: {chosen_q}")
-            sl_fd = stream_obj.open()
+            if streams:
+                sl_fd = target.open()
+            else:
+                resp = sess.http.get(target, stream=True, timeout=15)
+                resp.raise_for_status()
+                resp.raw.decode_content = True
+                sl_fd = resp.raw
             cmd = base + ["-ss", "2", "-i", "pipe:0", "-filter_complex", fg] + outs
             ff = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                   start_new_session=True)
@@ -1337,7 +1443,7 @@ def run_preview(cfg):
             if os.path.isfile(f"{out}/1_source_full.png"):
                 break
             bad.add(chosen_q)
-            if len(bad) >= len(streams):
+            if len(bad) >= len(available):
                 break
 
     if not os.path.isfile(f"{out}/1_source_full.png"):
