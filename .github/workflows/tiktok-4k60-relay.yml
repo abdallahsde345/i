@@ -19,9 +19,9 @@ on:
         required: false
         default: ""
       profile:
-        description: "جودة الإخراج (auto = أعلى بروفايل يحقق speed >= 1.2x على الـ runner ده، بيتحدد في أول ~30 ثانية)"
+        description: "جودة الإخراج (60fps دائماً — auto يختار أعلى بروفايل يحقق speed >= 1.2x)"
         type: choice
-        options: [auto, 4k60, 4k30, 1440p60, 1080p60, 720p60]
+        options: [auto, 4k60, 1440p60, 1080p60, 720p60]
         default: auto
       adaptive_downshift:
         description: "Adaptive Downshift: لو الـ encoder ما لحقش (eff_speed < 0.96 لمدة 15 ثانية) ينزل تلقائياً للبروفايل الأقل"
@@ -33,7 +33,7 @@ on:
         options: [auto, h264_uhd, h264_hd, h264_sd, h264_ld]
         default: auto
       video_bitrate_k:
-        description: "Bitrate للفيديو بالكيلوبت للبروفايل المختار فقط (فاضي = الافتراضي: 4k60=38000 / 4k30=22000 / 1440p60=20000 / 1080p60=10000 / 720p60=5500)"
+        description: "Bitrate للفيديو بالكيلوبت للبروفايل المختار فقط (فاضي = الافتراضي: 4k60=38000 / 1440p60=20000 / 1080p60=10000 / 720p60=5500)"
         type: string
         required: false
         default: ""
