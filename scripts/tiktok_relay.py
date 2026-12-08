@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-TikTok LIVE -> RTMP restream (قص كادر الكاميرا العلوي 16:9 + 4K60 + لوجو + إغلاق تلقائي)
-========================================================================================
-- يقص كادر الكاميرا العرضي 16:9 الموجود أعلى البث الطولي 9:16 (بدون المربعات السفلية أو الحواف).
-- لو المصدر عرضي جاهز (16:9) يأخذ الكادر العرضي كاملاً.
-- يبث بدقة 4K60 (3840x2160 @ 60fps) تلقائياً ويجلب البث بدون كوكيز.
+TikTok LIVE -> RTMP restream (دمج كامل: قص كادر الكاميرا 16:9 + بث عرضي/جولة + 4K60 + لوجو + إغلاق تلقائي)
+=============================================================================================================
+- يدعم تلقائياً 3 أوضاع للمصدر بدون تعديل يدوي:
+  1) بث طولي 9:16 مع شريط أسود علوي ومربعات جيست سفلية (مثل CapCut Scale 184% / Y -913): يقص كادر الكاميرا 16:9 من y=22%.
+  2) بث طولي بدون شريط علوي (ih <= iw*1.5): يقص كادر الكاميرا 16:9 من y=4.4%.
+  3) بث عرضي 16:9 (LIVE Studio فردي أو جولة بكادرين جنب بعض): يأخذ الكادر العرضي 16:9 كاملاً.
+- معمارية Zero Audio Drop على 60fps ثابتة مع إخراج 4K60 (3840x2160) وجلب البث بدون كوكيز.
 """
 import argparse
 import collections
@@ -25,9 +27,9 @@ import time
 import streamlink
 
 # ───────────────────────────── ثوابت ─────────────────────────────
-FPS = 60
+FPS = 60                                        # إيقاع المصدر والإخراج — ثابت 60fps دائماً
 AUDIO_RATE = 44100
-SPT = AUDIO_RATE // FPS                         # 735 عينة لكل فريم
+SPT = AUDIO_RATE // FPS                         # 735 عينة لكل فريم (44100/60 صحيح بالظبط)
 BPS = 4                                         # s16le ستيريو = 4 بايت/عينة
 AUDIO_TICK_BYTES = SPT * BPS                    # 2940
 SILENCE = bytes(AUDIO_TICK_BYTES)
@@ -39,7 +41,9 @@ FFMPEG = os.environ.get("FFMPEG", "ffmpeg")
 FFPROBE = os.environ.get("FFPROBE", "ffprobe")
 NICE = shutil.which("nice")
 
+# جميع البروفايلات 60 فريم/ثانية دائماً
 PROFILES = {
+    #            عرض   ارتفاع  fps  bitrate(kbps)  level
     "4k60":    {"w": 3840, "h": 2160, "fps": 60, "vb": 38000, "level": "5.2"},
     "1440p60": {"w": 2560, "h": 1440, "fps": 60, "vb": 20000, "level": "5.1"},
     "1080p60": {"w": 1920, "h": 1080, "fps": 60, "vb": 10000, "level": "4.2"},
@@ -48,6 +52,7 @@ PROFILES = {
 PROFILE_ORDER = ["4k60", "1440p60", "1080p60", "720p60"]
 DOWNSHIFT = {"4k60": "1440p60", "1440p60": "1080p60", "1080p60": "720p60"}
 
+# سحب أعلى جودة أصلية من تيك توك بأعلى بت ريت أولاً
 QUALITY_PRIORITY = (
     "h265_origin",
     "h265_uhd_60",
@@ -68,11 +73,13 @@ QUALITY_PRIORITY = (
     "best",
 )
 
-# قص كادر الكاميرا العلوي 16:9 من البث الطولي (y = 4.4% من الارتفاع، عرض كامل iw، ارتفاع iw*9/16)
-# ولو البث عرضي جاهز (iw >= ih) يأخذ الكادر العرضي 16:9 كاملاً من المنتصف
+# معادلة القص المدمجة (16:9 حقيقية دائماً):
+# - إذا كان البث عرضياً (iw >= ih): يأخذ الكادر العرضي 16:9 كاملاً (فردي أو جولة بكادرين).
+# - إذا كان البث طولياً 9:16 (ih > iw * 1.5): يتخطى الشريط الأسود العلوي (y = 22%) ويقص كادر الكاميرا 16:9 بعرض iw بدون مربعات الجيست السفلية.
+# - إذا كان البث طولياً قصيراً (ih <= iw * 1.5): يقص كادر الكاميرا 16:9 من y = 4.4%.
 DEFAULT_CROP = {
     "x": "if(gte(iw,ih),trunc((iw-min(iw,ih*16/9))/2/2)*2,0)",
-    "y": "if(gte(iw,ih),trunc((ih-min(ih,iw*9/16))/2/2)*2,trunc(ih*0.044/2)*2)",
+    "y": "if(gte(iw,ih),trunc((ih-min(ih,iw*9/16))/2/2)*2,if(gt(ih,iw*1.5),trunc(ih*0.22/2)*2,trunc(ih*0.044/2)*2))",
     "w": "if(gte(iw,ih),trunc(min(iw,ih*16/9)/2)*2,trunc(iw/2)*2)",
     "h": "if(gte(iw,ih),trunc(min(ih,iw*9/16)/2)*2,trunc((iw*9/16+1)/2)*2)",
 }
@@ -105,6 +112,7 @@ def _pipe_max():
 
 
 def bigger_pipe(fd, size=1 << 20):
+    """F_SETPIPE_SZ: الحد الأقصى للمستخدم العادي = pipe-max-size (1MB افتراضياً)."""
     size = min(size, _pipe_max())
     try:
         fcntl.fcntl(fd, F_SETPIPE_SZ, size)
@@ -323,6 +331,16 @@ def make_sl_session(extra_args=""):
                 elif tok.startswith("--http-proxy="):
                     session.set_option("http-proxy", tok.split("=", 1)[1])
                     i += 1
+                elif tok == "--http-cookie" and i + 1 < len(tokens):
+                    k, _, v = tokens[i + 1].partition("=")
+                    if k:
+                        session.http.cookies.set(k, v)
+                    i += 2
+                elif tok.startswith("--http-cookie="):
+                    k, _, v = tok.split("=", 1)[1].partition("=")
+                    if k:
+                        session.http.cookies.set(k, v)
+                    i += 1
                 else:
                     i += 1
     except Exception as exc:
@@ -372,6 +390,12 @@ def _find_stream_urls_in_obj(obj):
 
 
 def fetch_tiktok_direct_streams(session, tiktok_url):
+    """
+    يسحب روابط البث المباشر من TikTok بدون كوكيز تسجيل دخول عبر 3 مسارات:
+      1. تهيئة كوكي ttwid العام من الصفحة الرئيسية.
+      2. Webcast Room API (/api-live/user/room/) عبر www و webcast.
+      3. استخراج JSON المدمج في صفحة /@username/live.
+    """
     username = _extract_username(tiktok_url)
     if not username:
         return {}
@@ -452,7 +476,7 @@ def profile_params(cfg, name):
 
 
 def parse_args():
-    ap = argparse.ArgumentParser(description="TikTok LIVE -> RTMP relay (4K60 + crop + logo)")
+    ap = argparse.ArgumentParser(description="TikTok LIVE -> RTMP relay (crop + 4K60 + logo)")
     ap.add_argument("--mode", default=env("MODE", "stream"), choices=["stream", "preview", "benchmark"])
     ap.add_argument("--tiktok-username", default=env("TIKTOK_USERNAME"))
     ap.add_argument("--tiktok-url", default=env("TIKTOK_URL"))
@@ -467,16 +491,19 @@ def parse_args():
     ap.add_argument("--logo-margin-pct", type=float, default=float(env("LOGO_MARGIN_PCT", "1.5")))
     ap.add_argument("--intermediate", default=env("INTERMEDIATE", "1280x720"))
     ap.add_argument("--preset", default=env("X264_PRESET", "ultrafast"))
-    ap.add_argument("--tune", default=env("X264_TUNE", ""))
+    ap.add_argument("--tune", default=env("X264_TUNE", ""),
+                    help="فاضي افتراضياً: zerolatency بيفرض sliced-threads (أقل كفاءة على الأنوية المتعددة)")
     ap.add_argument("--x264-sliced", action="store_true", default=env("X264_SLICED", "0") == "1")
     ap.add_argument("--x264-threads", type=int, default=int(env("X264_THREADS", "0") or 0))
     ap.add_argument("--x264-extra", default=env("X264_EXTRA"))
     ap.add_argument("--filter-threads", type=int,
                     default=int(env("FILTER_THREADS", str(max(1, min(4, os.cpu_count() or 4))))))
     ap.add_argument("--src-threads", type=int, default=int(env("SRC_THREADS", "2")))
-    ap.add_argument("--push-nice", type=int, default=int(env("PUSH_NICE", "5")))
+    ap.add_argument("--push-nice", type=int, default=int(env("PUSH_NICE", "5")),
+                    help="أولوية الـ pusher أقل من المصدر/الصوت: لو المعالج زحمة يتأخر الفيديو الأول مش الصوت")
     ap.add_argument("--scale-flags", default=env("SCALE_FLAGS", "bicubic"))
-    ap.add_argument("--av-offset-ms", type=int, default=int(env("AV_OFFSET_MS", "0") or 0))
+    ap.add_argument("--av-offset-ms", type=int, default=int(env("AV_OFFSET_MS", "0") or 0),
+                    help="إزاحة الصوت بالمللي ثانية (+ لتأخير الصوت، - لتقديم الصوت)")
     ap.add_argument("--max-runtime-min", type=float, default=float(env("MAX_RUNTIME_MIN", "345")))
     ap.add_argument("--prebuffer-sec", type=float, default=float(env("PREBUFFER_SEC", "1.2")))
     ap.add_argument("--max-buffer-sec", type=float, default=float(env("MAX_BUFFER_SEC", "6.0")))
@@ -488,11 +515,13 @@ def parse_args():
     ap.add_argument("--no-ytdlp-fallback", action="store_true", default=env("YTDLP_FALLBACK", "1") == "0")
     ap.add_argument("--streamlink-args", default=env("STREAMLINK_EXTRA_ARGS"))
     ap.add_argument("--test-source", default=env("TEST_SOURCE"))
+    # Adaptive Downshift (بين بروفايلات 60fps فقط)
     ap.add_argument("--no-adaptive", action="store_true",
                     default=env("ADAPTIVE_DOWNSHIFT", "1").lower() in ("0", "false", "off", "no"))
     ap.add_argument("--downshift-speed", type=float, default=float(env("DOWNSHIFT_SPEED", "0.96")))
     ap.add_argument("--downshift-sec", type=float, default=float(env("DOWNSHIFT_SEC", "15")))
     ap.add_argument("--downshift-grace", type=float, default=float(env("DOWNSHIFT_GRACE_SEC", "12")))
+    # اختيار البروفايل التلقائي + البنشمارك
     ap.add_argument("--auto-min-speed", type=float, default=float(env("AUTO_MIN_SPEED", "1.2")))
     ap.add_argument("--auto-bench-sec", type=int, default=int(env("AUTO_BENCH_SEC", "8")))
     ap.add_argument("--bench-sec", type=int, default=int(env("BENCH_SEC", "45")))
@@ -588,6 +617,7 @@ def build_pusher_cmd(cfg, P, vin, ain, out_args, logo_png):
         cmd += ["-threads", str(cfg.x264_threads)]
     cmd += ["-x264-params", x264_params(cfg),
             "-level:v", P["level"], "-pix_fmt", "yuv420p",
+            # cfr + r=60: يضمن إرسال 60.00fps منتظمة ليوتيوب لتفعيل 2160p60 دائماً
             "-fps_mode:v", "cfr", "-r", str(fps),
             "-g", str(fps * 2), "-keyint_min", str(fps * 2), "-sc_threshold", "0", "-bf", "0",
             "-force_key_frames", "expr:gte(t,n_forced*2)",
@@ -615,6 +645,8 @@ def parse_progress_line(line, store):
 
 
 class Pusher(threading.Thread):
+    """ffmpeg الدفع. الكتابة بتتم من AudioWriter و VideoWriter (خيطين منفصلين) عبر write_audio/write_video."""
+
     def __init__(self, cfg, stop, profile):
         super().__init__(name="pusher", daemon=True)
         self.cfg, self.stop_evt = cfg, stop
@@ -626,7 +658,7 @@ class Pusher(threading.Thread):
         self.alock = threading.Lock()
         self.vfd = self.afd = None
         self.vw_started = self.aw_started = None
-        self.gate = threading.Event()
+        self.gate = threading.Event()   # يتفتح لما أول فريم فيديو يتقبل: ساعتا الصوت والفيديو بيبدأوا معاً
         self.restarts = 0
         self.downshifts = 0
         self.v_sent = 0
@@ -799,8 +831,14 @@ class Pusher(threading.Thread):
         log("push", f"ffmpeg خرج بكود {rc}")
 
 
-# ───────────────────────────── الـ Hub ─────────────────────────────
+# ───────────────────────────── الـ Hub: الصوت = ساعة المزامنة، الفيديو يتبعه ─────────────────────────────
 class Hub:
+    """
+    الصوت: bytearray مستمر (FIFO) — الاستهلاك الوحيد منه هو AudioWriter بإيقاع real-time، ومفيش أي مسار بيحذف
+           منه بسبب بطء الفيديو.
+    الفيديو: كل فريم له موقع = موقع عيّنة الصوت المقابلة له؛ الفريم المعروض = أحدث فريم موقعه <= موقع التشغيل الحالي.
+    """
+
     def __init__(self, cfg):
         self.lock = threading.Lock()
         ysz = cfg.iw * cfg.ih
@@ -930,6 +968,8 @@ def read_audio(fd, hub):
 
 
 class AudioWriter(threading.Thread):
+    """يكتب الصوت بإيقاع real-time ثابت (60 tick/s)."""
+
     def __init__(self, hub, pusher, stop):
         super().__init__(name="audio-writer", daemon=True)
         self.hub, self.pusher, self.stop_evt = hub, pusher, stop
@@ -949,6 +989,8 @@ class AudioWriter(threading.Thread):
 
 
 class VideoWriter(threading.Thread):
+    """يكتب الفيديو بإيقاع 60fps ثابت دائماً."""
+
     def __init__(self, hub, pusher, stop):
         super().__init__(name="video-writer", daemon=True)
         self.hub, self.pusher, self.stop_evt = hub, pusher, stop
@@ -1263,7 +1305,7 @@ def auto_select_profile(cfg):
 
 def run_benchmark(cfg):
     names = PROFILE_ORDER if cfg.profile == "auto" else [cfg.profile]
-    log("bench", f"اختبار {cfg.bench_sec}s لكل بروفايل 60fps — x264 "
+    log("bench", f"اختبار {cfg.bench_sec}s لكل بروفايل 60fps (من غير -re) — x264 "
                  f"{'sliced' if cfg.x264_sliced else 'frame'}-threads، filter_threads={cfg.filter_threads}")
     rows = []
     for name in names:
