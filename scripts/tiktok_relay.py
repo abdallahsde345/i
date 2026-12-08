@@ -1,8 +1,19 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-TikTok LIVE  ->  RTMP restream  (crop المتحدث الرئيسي + 4K60 + لوجو)  على GitHub Actions
+TikTok LIVE  ->  RTMP restream  (crop المتحدث الرئيسي + 4K + لوجو)  على GitHub Actions
 ===========================================================================================
+معمارية "Zero Audio Drop":
+
+  Stage A (SourceFeeder)   : streamlink -> FlvHevcAdapter -> ffmpeg (decode + crop + scale إلى intermediate)
+                             يخرج rawvideo صغير (960x540 افتراضياً) + PCM في أنبوبين منفصلين.
+  Hub                      : الصوت = FIFO مستمر لا يُحذف منه شيء أبداً (ساعة المزامنة الرئيسية).
+                             الفيديو = حلقة فريمات؛ كل فريم مرتبط بموقعه الزمني في الصوت.
+  AudioWriter (60Hz)       : يكتب الصوت للـ pusher بإيقاع real-time ثابت، ويملأ الفراغ بصمت عند انقطاع المصدر.
+  VideoWriter (profile fps): يختار دائماً "الفريم المطابق لما يُسمع الآن"؛ لو الـ encoder بطيء يتخطى فريمات
+                             الفيديو فقط (Frame Decimation) — الصوت لا يتأثر نهائياً.
+  Pusher                   : ffmpeg واحد (scale -> overlay لوجو -> libx264 -> AAC -> RTMP)
+                             مع Adaptive Downshift تلقائي لو الـ encoder ما لحقش.
 """
 import argparse
 import collections
@@ -10,6 +21,7 @@ import fcntl
 import math
 import os
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -19,10 +31,11 @@ import time
 import streamlink
 
 # ───────────────────────────── ثوابت ─────────────────────────────
-FPS = 60
+FPS = 60                                        # إيقاع المصدر (Stage A -> Hub) — ثابت
 AUDIO_RATE = 44100
-SAMPLES_PER_TICK = AUDIO_RATE // FPS            # 735 عينة لكل فريم فيديو (44100/60 صحيح بالظبط)
-AUDIO_TICK_BYTES = SAMPLES_PER_TICK * 2 * 2     # s16le ستيريو = 4 بايت/عينة → 2940
+SPT = AUDIO_RATE // FPS                         # 735 عينة لكل فريم مصدر (44100/60 صحيح بالظبط)
+BPS = 4                                         # s16le ستيريو = 4 بايت/عينة
+AUDIO_TICK_BYTES = SPT * BPS                    # 2940
 SILENCE = bytes(AUDIO_TICK_BYTES)
 F_SETPIPE_SZ = 1031
 WORKDIR = os.environ.get("RELAY_WORKDIR", "/tmp/relay")
@@ -30,14 +43,19 @@ SESSION_TTL_SEC = 600
 
 FFMPEG = os.environ.get("FFMPEG", "ffmpeg")
 FFPROBE = os.environ.get("FFPROBE", "ffprobe")
+NICE = shutil.which("nice")
 
 PROFILES = {
-    #            عرض   ارتفاع  bitrate(kbps)  level
-    "4k60":    {"w": 3840, "h": 2160, "vb": 38000, "level": "5.2"},
-    "1440p60": {"w": 2560, "h": 1440, "vb": 20000, "level": "5.1"},
-    "1080p60": {"w": 1920, "h": 1080, "vb": 10000, "level": "4.2"},
-    "720p60":  {"w": 1280, "h": 720,  "vb": 5500,  "level": "4.2"},
+    #            عرض   ارتفاع  fps  bitrate(kbps)  level
+    "4k60":    {"w": 3840, "h": 2160, "fps": 60, "vb": 38000, "level": "5.2"},
+    "4k30":    {"w": 3840, "h": 2160, "fps": 30, "vb": 22000, "level": "5.1"},
+    "1440p60": {"w": 2560, "h": 1440, "fps": 60, "vb": 20000, "level": "5.1"},
+    "1080p60": {"w": 1920, "h": 1080, "fps": 60, "vb": 10000, "level": "4.2"},
+    "720p60":  {"w": 1280, "h": 720,  "fps": 60, "vb": 5500,  "level": "4.2"},
 }
+# من الأعلى جودة إلى الأقل حِملاً على المعالج (بكسل/ثانية: 497M > 249M > 221M > 124M > 55M)
+PROFILE_ORDER = ["4k60", "4k30", "1440p60", "1080p60", "720p60"]
+DOWNSHIFT = {"4k60": "4k30", "4k30": "1440p60", "1440p60": "1080p60", "1080p60": "720p60"}
 
 # سحب أعلى جودة أصلية من تيك توك بأعلى بت ريت أولاً
 QUALITY_PRIORITY = (
@@ -87,7 +105,17 @@ def env(name, default=""):
 
 
 # ───────────────────────────── أدوات عامة ─────────────────────────────
+def _pipe_max():
+    try:
+        with open("/proc/sys/fs/pipe-max-size") as f:
+            return int(f.read().strip())
+    except Exception:
+        return 1 << 20
+
+
 def bigger_pipe(fd, size=1 << 20):
+    """F_SETPIPE_SZ: الحد الأقصى للمستخدم العادي = pipe-max-size (1MB افتراضياً) وأي طلب أكبر بيفشل EPERM."""
+    size = min(size, _pipe_max())
     try:
         fcntl.fcntl(fd, F_SETPIPE_SZ, size)
     except OSError:
@@ -134,7 +162,7 @@ def terminate_proc(p):
         kill_proc(p)
 
 
-def pump_lines(stream, tag, max_per_sec=15):
+def pump_lines(stream, tag, max_per_sec=15, ignore=()):
     def run():
         window, count = int(time.time()), 0
         try:
@@ -142,12 +170,13 @@ def pump_lines(stream, tag, max_per_sec=15):
                 now = int(time.time())
                 if now != window:
                     window, count = now, 0
+                line = raw.decode("utf-8", "replace").rstrip()
+                if not line or any(s in line for s in ignore):
+                    continue
                 count += 1
                 if count > max_per_sec:
                     continue
-                line = raw.decode("utf-8", "replace").rstrip()
-                if line:
-                    log(tag, line)
+                log(tag, line)
         except Exception:
             pass
     t = threading.Thread(target=run, daemon=True)
@@ -341,14 +370,22 @@ def select_tiktok_stream(streams, bad_qualities, preferred=""):
 
 
 # ───────────────────────────── الإعدادات ─────────────────────────────
+def profile_params(cfg, name):
+    P = dict(PROFILES[name])
+    P["name"] = name
+    if cfg.bitrate_k > 0 and name == cfg.profile_req:
+        P["vb"] = cfg.bitrate_k
+    return P
+
+
 def parse_args():
-    ap = argparse.ArgumentParser(description="TikTok LIVE -> RTMP relay (crop + 4K60 + logo)")
+    ap = argparse.ArgumentParser(description="TikTok LIVE -> RTMP relay (crop + 4K + logo)")
     ap.add_argument("--mode", default=env("MODE", "stream"), choices=["stream", "preview", "benchmark"])
     ap.add_argument("--tiktok-username", default=env("TIKTOK_USERNAME"))
     ap.add_argument("--tiktok-url", default=env("TIKTOK_URL"))
     ap.add_argument("--rtmp-url", default=env("RTMP_URL", "rtmp://a.rtmp.youtube.com/live2"))
     ap.add_argument("--stream-key", default=env("STREAM_KEY"))
-    ap.add_argument("--profile", default=env("PROFILE", "4k60"), choices=list(PROFILES))
+    ap.add_argument("--profile", default=env("PROFILE", "auto"), choices=["auto"] + PROFILE_ORDER)
     ap.add_argument("--quality", default=env("QUALITY", "auto"))
     ap.add_argument("--bitrate-k", type=int, default=int(env("VIDEO_BITRATE_K", "0") or 0))
     ap.add_argument("--crop", default=env("CROP"))
@@ -357,13 +394,22 @@ def parse_args():
     ap.add_argument("--logo-margin-pct", type=float, default=float(env("LOGO_MARGIN_PCT", "1.5")))
     ap.add_argument("--intermediate", default=env("INTERMEDIATE", "960x540"))
     ap.add_argument("--preset", default=env("X264_PRESET", "ultrafast"))
-    ap.add_argument("--tune", default=env("X264_TUNE", "zerolatency"))
+    ap.add_argument("--tune", default=env("X264_TUNE", ""),
+                    help="فاضي افتراضياً: zerolatency بيفرض sliced-threads (أقل كفاءة على الأنوية المتعددة)")
+    ap.add_argument("--x264-sliced", action="store_true", default=env("X264_SLICED", "0") == "1")
+    ap.add_argument("--x264-threads", type=int, default=int(env("X264_THREADS", "0") or 0))
+    ap.add_argument("--x264-extra", default=env("X264_EXTRA"))
+    ap.add_argument("--filter-threads", type=int,
+                    default=int(env("FILTER_THREADS", str(max(1, min(4, os.cpu_count() or 4))))))
+    ap.add_argument("--src-threads", type=int, default=int(env("SRC_THREADS", "2")))
+    ap.add_argument("--push-nice", type=int, default=int(env("PUSH_NICE", "5")),
+                    help="أولوية الـ pusher أقل من المصدر/الصوت: لو المعالج زحمة يتأخر الفيديو الأول مش الصوت")
     ap.add_argument("--scale-flags", default=env("SCALE_FLAGS", "fast_bilinear"))
     ap.add_argument("--av-offset-ms", type=int, default=int(env("AV_OFFSET_MS", "0") or 0),
                     help="إزاحة الصوت بالمللي ثانية (+ لتأخير الصوت، - لتقديم الصوت)")
     ap.add_argument("--max-runtime-min", type=float, default=float(env("MAX_RUNTIME_MIN", "345")))
     ap.add_argument("--prebuffer-sec", type=float, default=float(env("PREBUFFER_SEC", "1.2")))
-    ap.add_argument("--max-buffer-sec", type=float, default=float(env("MAX_BUFFER_SEC", "4.0")))
+    ap.add_argument("--max-buffer-sec", type=float, default=float(env("MAX_BUFFER_SEC", "6.0")))
     ap.add_argument("--stall-timeout", type=float, default=float(env("STALL_TIMEOUT", "10")))
     ap.add_argument("--start-timeout", type=float, default=float(env("START_TIMEOUT", "45")))
     ap.add_argument("--write-stall", type=float, default=float(env("WRITE_STALL_SEC", "20")))
@@ -372,12 +418,20 @@ def parse_args():
     ap.add_argument("--no-ytdlp-fallback", action="store_true", default=env("YTDLP_FALLBACK", "1") == "0")
     ap.add_argument("--streamlink-args", default=env("STREAMLINK_EXTRA_ARGS"))
     ap.add_argument("--test-source", default=env("TEST_SOURCE"))
+    # Adaptive Downshift
+    ap.add_argument("--no-adaptive", action="store_true",
+                    default=env("ADAPTIVE_DOWNSHIFT", "1").lower() in ("0", "false", "off", "no"))
+    ap.add_argument("--downshift-speed", type=float, default=float(env("DOWNSHIFT_SPEED", "0.96")))
+    ap.add_argument("--downshift-sec", type=float, default=float(env("DOWNSHIFT_SEC", "15")))
+    ap.add_argument("--downshift-grace", type=float, default=float(env("DOWNSHIFT_GRACE_SEC", "12")))
+    # اختيار البروفايل التلقائي + البنشمارك
+    ap.add_argument("--auto-min-speed", type=float, default=float(env("AUTO_MIN_SPEED", "1.2")))
+    ap.add_argument("--auto-bench-sec", type=int, default=int(env("AUTO_BENCH_SEC", "8")))
     ap.add_argument("--bench-sec", type=int, default=int(env("BENCH_SEC", "45")))
     a = ap.parse_args()
 
-    a.P = dict(PROFILES[a.profile])
-    if a.bitrate_k > 0:
-        a.P["vb"] = a.bitrate_k
+    a.profile_req = a.profile
+    a.P = profile_params(a, "4k60" if a.profile == "auto" else a.profile)
     try:
         a.iw, a.ih = [int(v) for v in a.intermediate.lower().split("x")]
         assert a.iw % 2 == 0 and a.ih % 2 == 0
@@ -412,51 +466,69 @@ def parse_args():
 
 
 # ───────────────────────────── Stage B: الـ Pusher ─────────────────────────────
-def prepare_logo(cfg):
+def prepare_logo(cfg, P):
     if not cfg.logo:
         return None
     if not os.path.isfile(cfg.logo):
         log("logo", f"الملف {cfg.logo} مش موجود — هكمل بدون لوجو")
         return None
     os.makedirs(WORKDIR, exist_ok=True)
-    out = os.path.join(WORKDIR, "logo_scaled.png")
-    lw = int(round(cfg.P["w"] * cfg.logo_pct / 100.0 / 2.0)) * 2
+    out = os.path.join(WORKDIR, f"logo_{P['w']}.png")
+    lw = int(round(P["w"] * cfg.logo_pct / 100.0 / 2.0)) * 2
     r = subprocess.run([FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-i", cfg.logo,
                         "-vf", f"scale={lw}:-2:flags=lanczos,format=rgba",
                         "-frames:v", "1", "-update", "1", out],
                        capture_output=True, text=True)
     if r.returncode != 0:
         sys.exit(f"فشل تجهيز اللوجو: {r.stderr[-400:]}")
-    log("logo", f"اللوجو جاهز: عرض {lw}px")
+    log("logo", f"اللوجو جاهز: عرض {lw}px (بروفايل {P['name']})")
     return out
 
 
-def build_pusher_cmd(cfg, vin, ain, out_args, logo_png):
-    P = cfg.P
-    W, H, vb = P["w"], P["h"], P["vb"]
+def x264_params(cfg):
+    # ultrafast بيضبط أغلبها أصلاً؛ كتابتها صريحة تضمن إن تغيير preset مايرجعش خصائص تقيلة بالغلط.
+    p = ["rc-lookahead=0", "sync-lookahead=0", "bframes=0", "scenecut=0", "aq-mode=0",
+         "me=dia", "subme=0", "trellis=0", "mbtree=0", "weightp=0", "ref=1",
+         f"sliced-threads={1 if cfg.x264_sliced else 0}"]
+    if cfg.x264_extra:
+        p.append(cfg.x264_extra)
+    return ":".join(p)
+
+
+def build_pusher_cmd(cfg, P, vin, ain, out_args, logo_png):
+    W, H, vb, fps = P["w"], P["h"], P["vb"], P["fps"]
     min_vb = int(vb * 0.90)
     max_vb = int(vb * 1.12)
     margin = int(round(W * cfg.logo_margin_pct / 100.0))
+    ft = str(cfg.filter_threads)
     cmd = [FFMPEG, "-hide_banner", "-loglevel", "warning", "-nostdin",
            "-nostats", "-progress", "pipe:1", "-stats_period", "2",
+           "-filter_threads", ft, "-filter_complex_threads", ft,
            "-sws_flags", cfg.scale_flags]
-    cmd += ["-thread_queue_size", "512"] + vin
-    cmd += ["-thread_queue_size", "512"] + ain
+    cmd += vin + ain
+    scale = f"setpts=PTS-STARTPTS,scale={W}:{H}:flags={cfg.scale_flags},setsar=1"
     if logo_png:
-        cmd += ["-loop", "1", "-framerate", str(FPS), "-i", logo_png]
-        fg = (f"[0:v]scale={W}:{H}:flags={cfg.scale_flags},setsar=1[bg];"
+        # صورة اللوجو فريم واحد (بدون -loop): الـ overlay بيكرر آخر فريم (repeatlast) فمفيش فك PNG كل فريم
+        cmd += ["-i", logo_png]
+        fg = (f"[0:v]{scale}[bg];"
               f"[2:v]format=yuva420p[lg];"
               f"[bg][lg]overlay=x=main_w-overlay_w-{margin}:y={margin}:"
-              f"format=yuv420:eof_action=repeat[v]")
+              f"format=yuv420:eof_action=repeat:repeatlast=1[v]")
         cmd += ["-filter_complex", fg, "-map", "[v]", "-map", "1:a"]
     else:
-        cmd += ["-vf", f"scale={W}:{H}:flags={cfg.scale_flags},setsar=1", "-map", "0:v", "-map", "1:a"]
+        cmd += ["-vf", scale, "-map", "0:v", "-map", "1:a"]
 
-    cmd += ["-c:v", "libx264", "-preset", cfg.preset, "-tune", cfg.tune,
-            "-threads", "0",
-            "-x264-params", "sliced-threads=1:rc-lookahead=0:sync-lookahead=0:bframes=0:scenecut=0:aq-mode=0",
+    cmd += ["-c:v", "libx264", "-preset", cfg.preset]
+    if cfg.tune:
+        cmd += ["-tune", cfg.tune]
+    if cfg.x264_threads > 0:
+        cmd += ["-threads", str(cfg.x264_threads)]
+    cmd += ["-x264-params", x264_params(cfg),
             "-level:v", P["level"], "-pix_fmt", "yuv420p",
-            "-r", str(FPS), "-g", "120", "-keyint_min", "120", "-sc_threshold", "0", "-bf", "0",
+            # vfr: الـ encoder مايكررش فريمات (التكرار كان بيزود الحِمل لما يتأخر)، والتوقيت الحقيقي محفوظ
+            "-fps_mode:v", "vfr",
+            "-g", str(fps * 2), "-keyint_min", str(fps * 2), "-sc_threshold", "0", "-bf", "0",
+            "-force_key_frames", "expr:gte(t,n_forced*2)",
             "-b:v", f"{vb}k", "-minrate", f"{min_vb}k", "-maxrate", f"{max_vb}k", "-bufsize", f"{vb * 2}k"]
     cmd += ["-c:a", "aac", "-b:a", "192k", "-ar", str(AUDIO_RATE), "-ac", "2"]
     cmd += ["-max_muxing_queue_size", "4096"] + out_args
@@ -481,29 +553,62 @@ def parse_progress_line(line, store):
 
 
 class Pusher(threading.Thread):
-    def __init__(self, cfg, logo_png, stop):
+    """ffmpeg الدفع. الكتابة بتتم من AudioWriter و VideoWriter (خيطين منفصلين) عبر write_audio/write_video."""
+
+    def __init__(self, cfg, stop, profile):
         super().__init__(name="pusher", daemon=True)
-        self.cfg, self.logo, self.stop_evt = cfg, logo_png, stop
-        self.wlock = threading.Lock()
+        self.cfg, self.stop_evt = cfg, stop
+        self.profile = profile
+        self.P = profile_params(cfg, profile)
+        self.fps = self.P["fps"]
+        self.next_profile = None
+        self.vlock = threading.Lock()
+        self.alock = threading.Lock()
         self.vfd = self.afd = None
-        self.write_started = None
+        self.vw_started = self.aw_started = None
+        self.gate = threading.Event()   # يتفتح لما أول فريم فيديو يتقبل: ساعتا الصوت والفيديو بيبدأوا معاً
         self.restarts = 0
+        self.downshifts = 0
+        self.v_sent = 0
+        self.v_miss = 0
+        self.eff = None
         self.prog = {}
 
-    def write_tick(self, frame, audio):
-        with self.wlock:
-            if self.vfd is None:
+    # ---- الكتابة (من خيوط الـ writers) ----
+    def write_video(self, frame):
+        with self.vlock:
+            fd = self.vfd
+            if fd is None:
                 return False
-            self.write_started = time.monotonic()
+            self.vw_started = time.monotonic()
             try:
-                write_all(self.afd, audio)
-                write_all(self.vfd, frame)
+                write_all(fd, frame)
+                ok = True
+            except OSError:
+                ok = False
+            finally:
+                self.vw_started = None
+        if ok:
+            self.v_sent += 1
+            if not self.gate.is_set():
+                self.gate.set()
+        return ok
+
+    def write_audio(self, chunk):
+        with self.alock:
+            fd = self.afd
+            if fd is None or not self.gate.is_set():
+                return False
+            self.aw_started = time.monotonic()
+            try:
+                write_all(fd, chunk)
                 return True
             except OSError:
                 return False
             finally:
-                self.write_started = None
+                self.aw_started = None
 
+    # ---- دورة الحياة ----
     def run(self):
         fails = 0
         while not self.stop_evt.is_set():
@@ -515,26 +620,48 @@ class Pusher(threading.Thread):
             up = time.monotonic() - t0
             if self.stop_evt.is_set():
                 break
-            self.restarts += 1
-            fails = fails + 1 if up < 30 else 0
-            wait = min(1 + 2 * fails, 15)
-            log("push", f"الـ pusher وقف بعد {up:.0f}s — إعادة اتصال بالوجهة بعد {wait}s (مرة رقم {self.restarts})")
+            if self.next_profile:
+                old = self.profile
+                self.profile = self.next_profile
+                self.next_profile = None
+                self.P = profile_params(self.cfg, self.profile)
+                self.fps = self.P["fps"]
+                self.downshifts += 1
+                fails = 0
+                wait = 0.5
+                log("push", f"⬇ Adaptive Downshift: {old} -> {self.profile} "
+                            f"({self.P['w']}x{self.P['h']}@{self.fps} {self.P['vb']}kbps)")
+            else:
+                self.restarts += 1
+                fails = fails + 1 if up < 30 else 0
+                wait = min(1 + 2 * fails, 15)
+                log("push", f"الـ pusher وقف بعد {up:.0f}s — إعادة اتصال بالوجهة بعد {wait}s (مرة رقم {self.restarts})")
             if self.stop_evt.wait(wait):
                 break
 
     def _once(self):
-        cfg = self.cfg
+        cfg, P = self.cfg, self.P
+        logo = prepare_logo(cfg, P)
         vr, vw = os.pipe()
         ar, aw = os.pipe()
-        bigger_pipe(vw, 4 << 20)
+        # الفيديو: أنبوب صغير (الافتراضي 64KB) عمداً — الـ backpressure لازم يوصل لـ VideoWriter بسرعة عشان يتخطى فريمات
         bigger_pipe(aw, 1 << 20)
-        vin = ["-probesize", "32", "-analyzeduration", "0",
+        vin = ["-thread_queue_size", "3", "-use_wallclock_as_timestamps", "1",
+               "-probesize", "32", "-analyzeduration", "0",
                "-f", "rawvideo", "-pix_fmt", "yuv420p", "-video_size", f"{cfg.iw}x{cfg.ih}",
-               "-framerate", str(FPS), "-i", f"pipe:{vr}"]
-        ain = ["-probesize", "32", "-analyzeduration", "0",
+               "-framerate", str(P["fps"]), "-i", f"pipe:{vr}"]
+        ain = ["-thread_queue_size", "1024", "-probesize", "32", "-analyzeduration", "0",
                "-f", "s16le", "-ar", str(AUDIO_RATE), "-ac", "2", "-i", f"pipe:{ar}"]
-        out = ["-flvflags", "no_duration_filesize", "-rtmp_buffer", "1000", "-f", "flv", cfg.dest]
-        cmd = build_pusher_cmd(cfg, vin, ain, out, self.logo)
+        out = ["-flvflags", "no_duration_filesize"]
+        if cfg.dest.startswith("rtmp"):
+            out += ["-rtmp_buffer", "1000"]
+        else:
+            out += ["-y"]      # للاختبار المحلي على ملف
+        out += ["-f", "flv", cfg.dest]
+        cmd = build_pusher_cmd(cfg, P, vin, ain, out, logo)
+        if NICE and cfg.push_nice > 0:
+            cmd = [NICE, "-n", str(cfg.push_nice)] + cmd
+        self.gate.clear()
         try:
             proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, pass_fds=(vr, ar), start_new_session=True)
@@ -544,119 +671,184 @@ class Pusher(threading.Thread):
             raise
         close_fd(vr)
         close_fd(ar)
-        with self.wlock:
-            self.vfd, self.afd = vw, aw
-        log("push", f"بدأ الإرسال → {cfg.P['w']}x{cfg.P['h']}@{FPS} {cfg.P['vb']}kbps ({cfg.preset}/{cfg.tune})")
-        pump_lines(proc.stderr, "ffmpeg-push")
+        started = time.monotonic()
+        with self.vlock:
+            self.vfd = vw
+        with self.alock:
+            self.afd = aw
+        log("push", f"بدأ الإرسال → {P['name']} {P['w']}x{P['h']}@{P['fps']} {P['vb']}kbps "
+                    f"({cfg.preset}{'/' + cfg.tune if cfg.tune else ''}, "
+                    f"{'sliced' if cfg.x264_sliced else 'frame'}-threads)")
+        pump_lines(proc.stderr, "ffmpeg-push",
+                   ignore=("Thread message queue blocking",))   # متوقع ومقصود (الـ queue صغيرة)
 
         def read_prog():
             for raw in iter(proc.stdout.readline, b""):
                 parse_progress_line(raw.decode("utf-8", "replace"), self.prog)
         threading.Thread(target=read_prog, daemon=True).start()
 
+        samples = collections.deque()
+        low_since = None
+        warned_floor = False
+        self.eff = None
         while proc.poll() is None:
             if self.stop_evt.is_set():
                 terminate_proc(proc)
                 break
-            ws = self.write_started
-            if ws is not None and time.monotonic() - ws > cfg.write_stall:
-                log("push", f"الكتابة متعلقة أكتر من {cfg.write_stall:.0f}s (الوجهة مش بتستقبل) → إعادة تشغيل")
-                kill_proc(proc)
+            now = time.monotonic()
+            for started_at in (self.vw_started, self.aw_started):
+                if started_at is not None and now - started_at > cfg.write_stall:
+                    log("push", f"الكتابة متعلقة أكتر من {cfg.write_stall:.0f}s (الوجهة مش بتستقبل) → إعادة تشغيل")
+                    kill_proc(proc)
+                    break
+            if proc.poll() is not None:
                 break
+
+            # ---- مراقبة الحمل: نسبة الفريمات اللي فعلاً دخلت الـ encoder من المطلوب (≈ enc_speed الحقيقي) ----
+            samples.append((now, self.v_sent))
+            while samples and now - samples[0][0] > 4.0:
+                samples.popleft()
+            if now - started >= cfg.downshift_grace and len(samples) >= 2 and \
+                    samples[-1][0] - samples[0][0] >= 3.0:
+                dt = samples[-1][0] - samples[0][0]
+                dn = samples[-1][1] - samples[0][1]
+                self.eff = dn / (self.fps * dt)
+                if not cfg.no_adaptive and self.eff < cfg.downshift_speed:
+                    if low_since is None:
+                        low_since = now
+                    elif now - low_since >= cfg.downshift_sec:
+                        nxt = DOWNSHIFT.get(self.profile)
+                        if nxt:
+                            log("push", f"⚠ eff_speed={self.eff:.2f} < {cfg.downshift_speed} لمدة "
+                                        f"{cfg.downshift_sec:.0f}s متواصلة → تحويل تلقائي إلى {nxt}")
+                            self.next_profile = nxt
+                            terminate_proc(proc)
+                            break
+                        elif not warned_floor:
+                            warned_floor = True
+                            log("push", f"⚠ المعالج مش لاحق حتى على أقل بروفايل ({self.profile})")
+                else:
+                    low_since = None
             self.stop_evt.wait(0.5)
+
         rc = proc.poll()
         kill_proc(proc)
-        with self.wlock:
+        with self.vlock:
             close_fd(vw)
+            self.vfd = None
+        with self.alock:
             close_fd(aw)
-            self.vfd = self.afd = None
+            self.afd = None
         self.prog.clear()
         log("push", f"ffmpeg خرج بكود {rc}")
 
 
-# ───────────────────────────── الـ Buffer (تزامن 1:1 محكم بين الصوت والصورة) ─────────────────────────────
+# ───────────────────────────── الـ Hub: الصوت = ساعة المزامنة، الفيديو يتبعه ─────────────────────────────
 class Hub:
+    """
+    الصوت: bytearray مستمر (FIFO) — الاستهلاك الوحيد منه هو AudioWriter بإيقاع real-time، ومفيش أي مسار بيحذف
+           منه بسبب بطء الفيديو. أي انحراف ساعات طويل المدى بيتعالج بـ slip عينة واحدة لكل tick (±0.136%)
+           بدل حذف أو قطع. الحذف الوحيد (resync) بيحصل لو المصدر نفسه اتأخر وجاب burst أكبر من MAX_BUFFER_SEC.
+    الفيديو: كل فريم له موقع = موقع عيّنة الصوت المقابلة له؛ الفريم المعروض = أحدث فريم موقعه <= موقع التشغيل الحالي.
+    """
+
     def __init__(self, cfg):
         self.lock = threading.Lock()
-        self.v_ticks = collections.deque()
-        self.a_ticks = collections.deque()
         ysz = cfg.iw * cfg.ih
         self.black = bytes([16]) * ysz + bytes([128]) * (ysz // 2)
         self.last = self.black
-        self.started = False
-        self.prebuf = max(1, int(cfg.prebuffer_sec * FPS))
-        self.max_frames = max(self.prebuf + 60, int(cfg.max_buffer_sec * FPS))
-        self.offset_ticks = int(round(cfg.av_offset_ms * FPS / 1000.0))
+        self.abuf = bytearray()
+        self.a_in = 0                   # إجمالي عينات الصوت الداخلة
+        self.a_play = 0                 # موقع التشغيل (عينات) — مرجع المزامنة
+        self.a_started = False
+        self.prebuf = max(SPT * 3, int(cfg.prebuffer_sec * AUDIO_RATE))
+        self.lo = max(SPT * 4, int(self.prebuf * 0.4))
+        self.hi = self.prebuf + int(0.6 * AUDIO_RATE)
+        self.max_samples = max(self.hi + AUDIO_RATE, int(cfg.max_buffer_sec * AUDIO_RATE))
+        self.offset_samples = int(round(cfg.av_offset_ms * AUDIO_RATE / 1000.0))
+        self.vring = collections.deque(maxlen=int(self.max_samples / SPT) + 2 * FPS)
+        self.v_base = 0
+        self.v_n = 0
         self.ready = threading.Event()
         self.frames_in = 0
         self.last_in = 0.0
         self.underruns = 0
-        self.dropped = 0
+        self.slips = 0
+        self.resyncs = 0
+        self.resync_samples = 0
 
     def reset_for_new_session(self):
         with self.lock:
-            self.v_ticks.clear()
-            self.a_ticks.clear()
-            self.started = False
+            self.v_base = self.a_in
+            self.v_n = 0
 
-    def _trim_overflow_locked(self):
-        while len(self.v_ticks) > self.max_frames and len(self.a_ticks) > self.max_frames:
-            self.v_ticks.popleft()
-            self.a_ticks.popleft()
-            self.dropped += 1
-        while len(self.v_ticks) > self.max_frames * 2:
-            self.v_ticks.popleft()
-            self.dropped += 1
-        while len(self.a_ticks) > self.max_frames * 2:
-            self.a_ticks.popleft()
+    def _check_ready_locked(self):
+        if len(self.abuf) // BPS >= self.prebuf and self.vring:
+            self.ready.set()
 
     def push_video(self, fr):
         with self.lock:
-            self.v_ticks.append(fr)
+            self.vring.append((self.v_base + self.v_n * SPT, fr))
+            self.v_n += 1
             self.frames_in += 1
             self.last_in = time.monotonic()
-            self._trim_overflow_locked()
-            if len(self.v_ticks) >= self.prebuf and len(self.a_ticks) >= self.prebuf:
-                self.ready.set()
+            self._check_ready_locked()
 
-    def push_audio_tick(self, tick_bytes):
+    def push_audio(self, tick_bytes):
         with self.lock:
-            self.a_ticks.append(tick_bytes)
-            self._trim_overflow_locked()
-            if len(self.v_ticks) >= self.prebuf and len(self.a_ticks) >= self.prebuf:
-                self.ready.set()
+            self.abuf.extend(tick_bytes)
+            self.a_in += len(tick_bytes) // BPS
+            n = len(self.abuf) // BPS
+            if n > self.max_samples:
+                # المصدر اتأخر وجاب burst: نرجّع العمق للـ prebuffer (الفيديو بيتبع تلقائياً لأن a_play بيتحرك معاه)
+                drop = n - self.prebuf
+                del self.abuf[:drop * BPS]
+                self.a_play += drop
+                self.resyncs += 1
+                self.resync_samples += drop
+            self._check_ready_locked()
 
-    def pop_tick(self):
+    def next_audio(self):
+        """tick واحد (735 عينة) — دايماً بيرجع بيانات: صوت حقيقي أو صمت لو المصدر مقطوع."""
         with self.lock:
-            if not self.started:
-                need = self.prebuf + abs(self.offset_ticks)
-                if len(self.v_ticks) >= need and len(self.a_ticks) >= need:
-                    if self.offset_ticks > 0:
-                        for _ in range(self.offset_ticks):
-                            self.v_ticks.popleft()
-                    elif self.offset_ticks < 0:
-                        for _ in range(-self.offset_ticks):
-                            self.a_ticks.popleft()
-                    common = min(len(self.v_ticks), len(self.a_ticks))
-                    while len(self.v_ticks) > common:
-                        self.v_ticks.popleft()
-                    while len(self.a_ticks) > common:
-                        self.a_ticks.popleft()
-                    self.started = True
+            depth = len(self.abuf) // BPS
+            if not self.a_started:
+                if depth >= self.prebuf:
+                    self.a_started = True
                 else:
-                    return self.last, SILENCE, True
+                    return SILENCE, False
+            elif depth < SPT + 1:
+                self.a_started = False
+                self.underruns += 1
+                return SILENCE, False
+            n_in = SPT
+            if depth > self.hi:
+                n_in = SPT + 1
+                self.slips += 1
+            elif depth < self.lo:
+                n_in = SPT - 1
+                self.slips += 1
+            raw = bytes(self.abuf[:n_in * BPS])
+            del self.abuf[:n_in * BPS]
+            self.a_play += n_in
+        if n_in > SPT:
+            raw = raw[:AUDIO_TICK_BYTES]
+        elif n_in < SPT:
+            raw = raw + raw[-BPS:]
+        return raw, True
 
-            if self.v_ticks and self.a_ticks:
-                self.last = self.v_ticks.popleft()
-                audio = self.a_ticks.popleft()
-                return self.last, audio, False
-
-            self.underruns += 1
-            return self.last, SILENCE, True
+    def pick_frame(self):
+        with self.lock:
+            target = self.a_play + self.offset_samples
+            for pos, fr in reversed(self.vring):
+                if pos <= target:
+                    self.last = fr
+                    break
+            return self.last
 
     def level(self):
         with self.lock:
-            return min(len(self.v_ticks), len(self.a_ticks)), not self.started
+            return len(self.abuf) / BPS / AUDIO_RATE, not self.a_started
 
 
 def read_video(fd, size, hub):
@@ -670,7 +862,7 @@ def read_video(fd, size, hub):
                 if not n:
                     return
                 pos += n
-            hub.push_video(bytes(buf))
+            hub.push_video(buf)
 
 
 def read_audio(fd, hub):
@@ -684,10 +876,54 @@ def read_audio(fd, hub):
             pos = 0
             limit = len(stash) - AUDIO_TICK_BYTES
             while pos <= limit:
-                hub.push_audio_tick(bytes(stash[pos:pos + AUDIO_TICK_BYTES]))
+                hub.push_audio(bytes(stash[pos:pos + AUDIO_TICK_BYTES]))
                 pos += AUDIO_TICK_BYTES
             if pos > 0:
                 del stash[:pos]
+
+
+class AudioWriter(threading.Thread):
+    """يكتب الصوت بإيقاع real-time ثابت (60 tick/s). مفيش مسار يتخطى فيه ticks: لو اتأخر بيكتب burst يعوّض."""
+
+    def __init__(self, hub, pusher, stop):
+        super().__init__(name="audio-writer", daemon=True)
+        self.hub, self.pusher, self.stop_evt = hub, pusher, stop
+
+    def run(self):
+        tick = 1.0 / FPS
+        next_t = time.monotonic()
+        while not self.stop_evt.is_set():
+            now = time.monotonic()
+            if next_t > now:
+                time.sleep(next_t - now)
+            chunk, _real = self.hub.next_audio()
+            self.pusher.write_audio(chunk)
+            next_t += tick
+            if time.monotonic() - next_t > 3.0:     # توقف طويل جداً (مش متوقع) — نعيد ضبط الجدول بس، مش بنحذف داتا
+                next_t = time.monotonic()
+
+
+class VideoWriter(threading.Thread):
+    """يكتب الفيديو بإيقاع fps البروفايل. لو الـ encoder بطيء الكتابة بتتعلق (backpressure) والـ ticks الفايتة بتتخطى."""
+
+    def __init__(self, hub, pusher, stop):
+        super().__init__(name="video-writer", daemon=True)
+        self.hub, self.pusher, self.stop_evt = hub, pusher, stop
+
+    def run(self):
+        next_t = time.monotonic()
+        while not self.stop_evt.is_set():
+            tick = 1.0 / self.pusher.fps
+            now = time.monotonic()
+            if next_t > now:
+                time.sleep(next_t - now)
+            self.pusher.write_video(self.hub.pick_frame())
+            next_t += tick
+            lag = time.monotonic() - next_t
+            if lag > tick:
+                n = int(lag / tick)
+                self.pusher.v_miss += n          # Video Frame Decimation: فريمات اتخطت (الصوت مش متأثر)
+                next_t += n * tick
 
 
 # ───────────────────────────── Stage A: مصدر TikTok ─────────────────────────────
@@ -774,7 +1010,7 @@ class SourceFeeder(threading.Thread):
         hub.reset_for_new_session()
         vr, vw = os.pipe()
         ar, aw = os.pipe()
-        bigger_pipe(vr, 4 << 20)
+        bigger_pipe(vr, 1 << 20)
         bigger_pipe(ar, 1 << 20)
         pull_proc = ff = None
         sl_fd = None
@@ -804,14 +1040,14 @@ class SourceFeeder(threading.Thread):
                     return 0
                 log("source", f"فتح جودة: {chosen_q}")
                 sl_fd = stream_obj.open()
-                pre = ["-threads", "2", "-i", "pipe:0"]
+                pre = ["-threads", str(cfg.src_threads), "-i", "pipe:0"]
                 stdin = subprocess.PIPE
             else:  # ytdlp
                 yt_cmd = resolve_ytdlp_cmd(cfg)
                 pull_proc = subprocess.Popen(yt_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                              start_new_session=True)
                 pump_lines(pull_proc.stderr, "yt-dlp")
-                pre = ["-threads", "2", "-i", "pipe:0"]
+                pre = ["-threads", str(cfg.src_threads), "-i", "pipe:0"]
                 stdin = pull_proc.stdout
 
             cmd = [FFMPEG, "-hide_banner", "-loglevel", "warning", "-nostdin",
@@ -909,23 +1145,104 @@ class SourceFeeder(threading.Thread):
         return hub.frames_in - frames0
 
 
+# ───────────────────────────── بنشمارك + اختيار البروفايل التلقائي ─────────────────────────────
+def bench_profile(cfg, name, secs, tag="bench", verbose=False):
+    """يشغّل نفس سلسلة الـ pusher بالظبط (scale + لوجو + libx264) على مصدر تجريبي بأقصى سرعة ويرجع الـ speed الوسيط."""
+    P = dict(PROFILES[name])
+    P["name"] = name
+    logo = prepare_logo(cfg, P)
+    out = ["-t", str(secs), "-f", "null", "-"]
+    cmd = build_pusher_cmd(
+        cfg, P,
+        ["-f", "lavfi", "-i", f"testsrc2=size={cfg.iw}x{cfg.ih}:rate={P['fps']}"],
+        ["-f", "lavfi", "-i", f"anullsrc=r={AUDIO_RATE}:cl=stereo"],
+        out, logo)
+    if NICE and cfg.push_nice > 0:
+        cmd = [NICE, "-n", str(cfg.push_nice)] + cmd
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, start_new_session=True)
+    pump_lines(proc.stderr, f"ffmpeg-{tag}")
+    prog, speeds = {}, []
+    for raw in iter(proc.stdout.readline, b""):
+        parse_progress_line(raw.decode("utf-8", "replace"), prog)
+        if raw.startswith(b"speed=") and prog.get("speed"):
+            speeds.append(prog["speed"])
+            if verbose:
+                log(tag, f"[{name}] speed={prog['speed']:.2f}x fps={prog.get('fps')}")
+    proc.wait()
+    tail = speeds[len(speeds) // 3:] or speeds
+    if not tail:
+        return None, None
+    tail = sorted(tail)
+    return tail[len(tail) // 2], tail[0]
+
+
+def auto_select_profile(cfg):
+    log("auto", f"اختيار البروفايل تلقائياً: أعلى جودة يحقق speed >= {cfg.auto_min_speed}x "
+                f"(كل اختبار {cfg.auto_bench_sec}s)")
+    chosen = PROFILE_ORDER[-1]
+    for name in PROFILE_ORDER:
+        med, mn = bench_profile(cfg, name, cfg.auto_bench_sec, tag="auto")
+        if med is None:
+            log("auto", f"{name}: فشل الاختبار — تخطي")
+            continue
+        log("auto", f"{name}: speed وسيط = {med:.2f}x (أدنى {mn:.2f}x)")
+        if med >= cfg.auto_min_speed:
+            chosen = name
+            break
+    log("auto", f"✔ البروفايل المختار: {chosen}")
+    return chosen
+
+
+def run_benchmark(cfg):
+    names = PROFILE_ORDER if cfg.profile == "auto" else [cfg.profile]
+    log("bench", f"اختبار {cfg.bench_sec}s لكل بروفايل (من غير -re) — x264 "
+                 f"{'sliced' if cfg.x264_sliced else 'frame'}-threads، filter_threads={cfg.filter_threads}")
+    rows = []
+    for name in names:
+        P = PROFILES[name]
+        log("bench", f"{name}: {P['w']}x{P['h']}@{P['fps']} {P['vb']}kbps")
+        med, mn = bench_profile(cfg, name, cfg.bench_sec, tag="bench", verbose=True)
+        if med is None:
+            sys.exit("البنشمارك فشل (مفيش أرقام speed)")
+        rows.append((name, med, mn))
+        verdict = ("✔ ممتاز: فيه هامش كفاية لـ Stage A (decode/crop) والبث الحقيقي" if med >= 1.2 else
+                   "⚠ حدّي: ممكن يتقطع لما المصدر يعمل reconnect" if med >= 1.0 else
+                   "✘ مش هيلحق real-time")
+        log("bench", f"{name}: speed المتوسط = {med:.2f}x (أصغر قيمة {mn:.2f}x) — {verdict}")
+    ghs = os.environ.get("GITHUB_STEP_SUMMARY")
+    if ghs:
+        with open(ghs, "a", encoding="utf-8") as f:
+            f.write("### Benchmark\n\n| profile | median speed | min |\n|---|---|---|\n")
+            for name, med, mn in rows:
+                f.write(f"| `{name}` | **{med:.2f}x** | {mn:.2f}x |\n")
+
+
 # ───────────────────────────── أوضاع التشغيل ─────────────────────────────
 def run_stream(cfg):
     if not cfg.dest:
         sys.exit("لازم STREAM_KEY (مفتاح بث يوتيوب) — من الـ Inputs أو الـ Secrets")
     if not cfg.tiktok_url and not cfg.test_source:
         sys.exit("لازم TIKTOK_USERNAME (يوزر نيم تيك توك)")
-    logo = prepare_logo(cfg)
     stop = threading.Event()
     for s in (signal.SIGTERM, signal.SIGINT):
         signal.signal(s, lambda *_: stop.set())
 
+    if cfg.profile == "auto":
+        cfg.profile = auto_select_profile(cfg)
+        cfg.profile_req = cfg.profile
+    else:
+        cfg.profile_req = cfg.profile
+
     hub = Hub(cfg)
     src = SourceFeeder(cfg, hub, stop)
-    push = Pusher(cfg, logo, stop)
+    push = Pusher(cfg, stop, cfg.profile)
+    audio_w = AudioWriter(hub, push, stop)
+    video_w = VideoWriter(hub, push, stop)
     t_start = time.monotonic()
     deadline = t_start + cfg.max_runtime_min * 60
-    log("main", f"بدء — profile={cfg.profile} crop={cfg.crop_d} intermediate={cfg.iw}x{cfg.ih}")
+    log("main", f"بدء — profile={push.profile} crop={cfg.crop_d} intermediate={cfg.iw}x{cfg.ih} "
+                f"adaptive={'off' if cfg.no_adaptive else 'on'}")
     src.start()
 
     if not cfg.no_wait_source:
@@ -933,23 +1250,25 @@ def run_stream(cfg):
         while not stop.is_set() and not hub.ready.is_set() and time.monotonic() < deadline:
             stop.wait(0.2)
     push.start()
-
-    skipped = 0
+    audio_w.start()
+    video_w.start()
 
     def stats():
+        last_miss = 0
         while not stop.wait(30):
-            lvl, frozen = hub.level()
+            depth, rebuf = hub.level()
+            miss = push.v_miss
             sp = push.prog.get("speed")
-            log("stat", f"src={src.state} buf={lvl}f frozen={frozen} underruns={hub.underruns} "
-                        f"dropped={hub.dropped} enc_speed={sp} enc_fps={push.prog.get('fps')} "
-                        f"bitrate={push.prog.get('bitrate')} push_restarts={push.restarts} "
-                        f"src_attempts={src.attempts} skipped_ticks={skipped}")
-            if sp is not None and sp < 0.95:
-                log("stat", "⚠ المعالج مش لاحق (speed < 1.0) — قلّل الـ profile لـ 1440p60")
+            eff = push.eff
+            log("stat", f"profile={push.profile} src={src.state} abuf={depth:.2f}s rebuffering={rebuf} "
+                        f"a_underruns={hub.underruns} a_slips={hub.slips} a_resyncs={hub.resyncs} "
+                        f"v_sent={push.v_sent} v_skipped={miss}(+{miss - last_miss}) "
+                        f"eff_speed={'%.2f' % eff if eff is not None else '-'} enc_fps={push.prog.get('fps')} "
+                        f"ff_speed={sp} bitrate={push.prog.get('bitrate')} push_restarts={push.restarts} "
+                        f"downshifts={push.downshifts} src_attempts={src.attempts}")
+            last_miss = miss
     threading.Thread(target=stats, daemon=True).start()
 
-    tick = 1.0 / FPS
-    next_t = time.monotonic()
     restart_needed = False
     while not stop.is_set():
         now = time.monotonic()
@@ -961,67 +1280,21 @@ def run_stream(cfg):
                 now - hub.last_in > cfg.offline_exit_min * 60:
             log("main", f"المصدر فصل أكتر من {cfg.offline_exit_min:.0f} دقيقة — إنهاء")
             break
-        if next_t > now:
-            time.sleep(next_t - now)
-        frame, audio, _ = hub.pop_tick()
-        push.write_tick(frame, audio)
-        next_t += tick
-        lag = time.monotonic() - next_t
-        if lag > 0.25:
-            n = int(lag / tick)
-            skipped += n
-            next_t += n * tick
+        stop.wait(0.5)
 
     stop.set()
     set_output("restart_needed", "true" if restart_needed else "false")
+    set_output("final_profile", push.profile)
     src.join(10)
     push.join(10)
-    log("main", "تم الإيقاف")
-
-
-def run_benchmark(cfg):
-    logo = prepare_logo(cfg)
-    P = cfg.P
-    out = ["-t", str(cfg.bench_sec), "-f", "null", "-"]
-    cmd = build_pusher_cmd(
-        cfg,
-        ["-f", "lavfi", "-i", f"testsrc2=size={cfg.iw}x{cfg.ih}:rate={FPS}"],
-        ["-f", "lavfi", "-i", f"anullsrc=r={AUDIO_RATE}:cl=stereo"],
-        out, logo)
-    log("bench", f"اختبار {cfg.bench_sec}s على {P['w']}x{P['h']}@{FPS} {P['vb']}kbps — شغال بأقصى سرعة (من غير -re)")
-    speeds = []
-    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, start_new_session=True)
-    pump_lines(proc.stderr, "ffmpeg-bench")
-    prog = {}
-    for raw in iter(proc.stdout.readline, b""):
-        parse_progress_line(raw.decode("utf-8", "replace"), prog)
-        if raw.startswith(b"speed=") and prog.get("speed"):
-            speeds.append(prog["speed"])
-            log("bench", f"speed={prog['speed']:.2f}x fps={prog.get('fps')}")
-    proc.wait()
-    tail = speeds[len(speeds) // 3:] or speeds
-    if not tail:
-        sys.exit("البنشمارك فشل (مفيش أرقام speed)")
-    tail.sort()
-    med = tail[len(tail) // 2]
-    log("bench", "─" * 50)
-    log("bench", f"الـ speed المتوسط = {med:.2f}x   (أصغر قيمة {tail[0]:.2f}x)")
-    if med >= 1.3:
-        log("bench", "✔ ممتاز: فيه هامش كفاية لـ Stage A (decode/crop) والبث الحقيقي")
-    elif med >= 1.0:
-        log("bench", "⚠ حدّي: هيشتغل بس ممكن يتقطع لما المصدر يعمل reconnect — يفضل profile أقل")
-    else:
-        log("bench", "✘ مش هيلحق real-time: استخدم PROFILE=1440p60 أو 1080p60")
-    ghs = os.environ.get("GITHUB_STEP_SUMMARY")
-    if ghs:
-        with open(ghs, "a", encoding="utf-8") as f:
-            f.write(f"### Benchmark `{cfg.profile}`\n\nمتوسط speed: **{med:.2f}x** (min {tail[0]:.2f}x)\n")
+    audio_w.join(3)
+    video_w.join(3)
+    log("main", f"تم الإيقاف (آخر بروفايل: {push.profile})")
 
 
 def run_preview(cfg):
     if not cfg.tiktok_url and not cfg.test_source:
-        sys.exit("لازم TIKTOK_USERNAME")
+        sys.exit("لازم TIKTOK_USERNAME (يوزر نيم تيك توك)")
     out = "preview"
     os.makedirs(out, exist_ok=True)
     c = cfg.crop_d
@@ -1089,8 +1362,9 @@ def run_preview(cfg):
     log("preview", f"أبعاد فريم المصدر الحقيقية: {iw}x{ih}")
     log("preview", f"الـ crop الفعلي بالبكسل: x={x} y={y} w={w} h={h}  (النسبة {w / h:.4f} — 16:9 = 1.7778)"
         if None not in (x, y, w, h) else "الـ crop مكتوب بمعادلة معقدة — شوف الصور")
-    logo = prepare_logo(cfg)
-    W, H = cfg.P["w"], cfg.P["h"]
+    P = cfg.P
+    logo = prepare_logo(cfg, P)
+    W, H = P["w"], P["h"]
     margin = int(round(W * cfg.logo_margin_pct / 100.0))
     if logo:
         fg2 = (f"[0:v]scale={W}:{H}:flags={cfg.scale_flags},format=rgba[bg];[1:v]format=rgba[lg];"
