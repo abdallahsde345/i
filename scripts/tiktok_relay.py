@@ -5,14 +5,14 @@ TikTok LIVE  ->  RTMP restream  (crop المتحدث الرئيسي + 4K60 + ل�
 ===========================================================================================
 معمارية "Zero Audio Drop" + 60 FPS ثابتة دائماً:
 
-  Stage A (SourceFeeder)   : streamlink -> FlvHevcAdapter -> ffmpeg (decode + crop + scale إلى intermediate)
-                             يخرج rawvideo صغير (960x540 افتراضياً) + PCM في أنبوبين منفصلين.
+  Stage A (SourceFeeder)   : streamlink -> FlvHevcAdapter -> ffmpeg (decode + crop + lanczos scale)
+                             يخرج rawvideo عالي الدقة (1600x900 افتراضياً) + PCM في أنبوبين منفصلين.
   Hub                      : الصوت = FIFO مستمر لا يُحذف منه شيء أبداً (ساعة المزامنة الرئيسية).
                              الفيديو = حلقة فريمات؛ كل فريم مرتبط بموقعه الزمني في الصوت.
   AudioWriter (60Hz)       : يكتب الصوت للـ pusher بإيقاع real-time ثابت، ويملأ الفراغ بصمت عند انقطاع المصدر.
   VideoWriter (60Hz)       : يختار دائماً "الفريم المطابق لما يُسمع الآن" بإيقاع 60fps ثابت؛ لو الـ encoder
                              تأخر لحظياً يتخطى فريمات الفيديو فقط — الصوت لا يتأثر نهائياً.
-  Pusher                   : ffmpeg واحد (scale -> overlay لوجو -> libx264 CFR 60fps -> AAC -> RTMP)
+  Pusher                   : ffmpeg واحد (bicubic scale -> overlay لوجو -> libx264 CFR 60fps -> AAC -> RTMP)
                              مع Adaptive Downshift تلقائي بين بروفايلات 60fps فقط.
 """
 import argparse
@@ -50,10 +50,10 @@ NICE = shutil.which("nice")
 # جميع البروفايلات 60 فريم/ثانية دائماً
 PROFILES = {
     #            عرض   ارتفاع  fps  bitrate(kbps)  level
-    "4k60":    {"w": 3840, "h": 2160, "fps": 60, "vb": 25000, "level": "5.2"},
-    "1440p60": {"w": 2560, "h": 1440, "fps": 60, "vb": 16000, "level": "5.1"},
-    "1080p60": {"w": 1920, "h": 1080, "fps": 60, "vb": 9500,  "level": "4.2"},
-    "720p60":  {"w": 1280, "h": 720,  "fps": 60, "vb": 5500,  "level": "4.2"},
+    "4k60":    {"w": 3840, "h": 2160, "fps": 60, "vb": 28000, "level": "5.2"},
+    "1440p60": {"w": 2560, "h": 1440, "fps": 60, "vb": 18000, "level": "5.1"},
+    "1080p60": {"w": 1920, "h": 1080, "fps": 60, "vb": 10000, "level": "4.2"},
+    "720p60":  {"w": 1280, "h": 720,  "fps": 60, "vb": 6000,  "level": "4.2"},
 }
 PROFILE_ORDER = ["4k60", "1440p60", "1080p60", "720p60"]
 DOWNSHIFT = {"4k60": "1440p60", "1440p60": "1080p60", "1080p60": "720p60"}
@@ -478,16 +478,17 @@ def parse_args():
     ap.add_argument("--logo", default=env("LOGO_PATH", "assets/logo.png"))
     ap.add_argument("--logo-pct", type=float, default=float(env("LOGO_WIDTH_PCT", "12")))
     ap.add_argument("--logo-margin-pct", type=float, default=float(env("LOGO_MARGIN_PCT", "1.5")))
-    ap.add_argument("--intermediate", default=env("INTERMEDIATE", "960x540"))
+    ap.add_argument("--intermediate", default=env("INTERMEDIATE", "1600x900"))
     ap.add_argument("--preset", default=env("X264_PRESET", "ultrafast"))
     ap.add_argument("--tune", default=env("X264_TUNE", ""))
-    ap.add_argument("--x264-sliced", action="store_true", default=env("X264_SLICED", "1") == "1")
+    ap.add_argument("--x264-sliced", action="store_true",
+                    default=env("X264_SLICED", "1").lower() not in ("0", "false", "no"))
     ap.add_argument("--x264-threads", type=int, default=int(env("X264_THREADS", "0") or 0))
     ap.add_argument("--x264-extra", default=env("X264_EXTRA"))
     ap.add_argument("--filter-threads", type=int, default=int(env("FILTER_THREADS", default_ft)))
     ap.add_argument("--src-threads", type=int, default=int(env("SRC_THREADS", "1")))
     ap.add_argument("--push-nice", type=int, default=int(env("PUSH_NICE", "5")))
-    ap.add_argument("--scale-flags", default=env("SCALE_FLAGS", "fast_bilinear"))
+    ap.add_argument("--scale-flags", default=env("SCALE_FLAGS", "bicubic"))
     ap.add_argument("--av-offset-ms", type=int, default=int(env("AV_OFFSET_MS", "0") or 0))
     ap.add_argument("--max-runtime-min", type=float, default=float(env("MAX_RUNTIME_MIN", "345")))
     ap.add_argument("--prebuffer-sec", type=float, default=float(env("PREBUFFER_SEC", "1.2")))
@@ -507,7 +508,7 @@ def parse_args():
     ap.add_argument("--downshift-sec", type=float, default=float(env("DOWNSHIFT_SEC", "10")))
     ap.add_argument("--downshift-grace", type=float, default=float(env("DOWNSHIFT_GRACE_SEC", "10")))
     # اختيار البروفايل التلقائي + البنشمارك
-    ap.add_argument("--auto-min-speed", type=float, default=float(env("AUTO_MIN_SPEED", "1.45")))
+    ap.add_argument("--auto-min-speed", type=float, default=float(env("AUTO_MIN_SPEED", "1.40")))
     ap.add_argument("--auto-bench-sec", type=int, default=int(env("AUTO_BENCH_SEC", "8")))
     ap.add_argument("--bench-sec", type=int, default=int(env("BENCH_SEC", "45")))
     a = ap.parse_args()
@@ -518,7 +519,7 @@ def parse_args():
         a.iw, a.ih = [int(v) for v in a.intermediate.lower().split("x")]
         assert a.iw % 2 == 0 and a.ih % 2 == 0
     except Exception:
-        sys.exit("INTERMEDIATE لازم يكون بالشكل 960x540 (أرقام زوجية)")
+        sys.exit("INTERMEDIATE لازم يكون بالشكل 1600x900 (أرقام زوجية)")
     a.vsize = a.iw * a.ih * 3 // 2
 
     crop = dict(DEFAULT_CROP)
@@ -565,9 +566,21 @@ def prepare_logo(cfg, P):
 
 
 def x264_params(cfg):
-    p = ["rc-lookahead=0", "sync-lookahead=0", "bframes=0", "scenecut=0", "aq-mode=0",
-         "me=dia", "subme=0", "trellis=0", "mbtree=0", "weightp=0", "ref=1", "deblock=0:0",
-         f"sliced-threads={1 if cfg.x264_sliced else 0}"]
+    p = [
+        "rc-lookahead=0",
+        "sync-lookahead=0",
+        "bframes=0",
+        "scenecut=0",
+        "aq-mode=1",
+        "aq-strength=1.15",
+        "me=hex",
+        "subme=2",
+        "trellis=0",
+        "mbtree=0",
+        "weightp=0",
+        "ref=1",
+        f"sliced-threads={1 if cfg.x264_sliced else 0}",
+    ]
     if cfg.x264_extra:
         p.append(cfg.x264_extra)
     return ":".join(p)
@@ -575,8 +588,8 @@ def x264_params(cfg):
 
 def build_pusher_cmd(cfg, P, vin, ain, out_args, logo_png):
     W, H, vb, fps = P["w"], P["h"], P["vb"], P["fps"]
-    min_vb = int(vb * 0.90)
-    max_vb = int(vb * 1.12)
+    min_vb = int(vb * 0.85)
+    max_vb = int(vb * 1.15)
     margin = int(round(W * cfg.logo_margin_pct / 100.0))
     ft = str(cfg.filter_threads)
     cmd = [FFMPEG, "-hide_banner", "-loglevel", "warning", "-nostdin",
@@ -751,7 +764,7 @@ class Pusher(threading.Thread):
             self.afd = aw
         log("push", f"بدأ الإرسال → {P['name']} {P['w']}x{P['h']}@{P['fps']} {P['vb']}kbps "
                     f"({cfg.preset}{'/' + cfg.tune if cfg.tune else ''}, "
-                    f"{'sliced' if cfg.x264_sliced else 'frame'}-threads)")
+                    f"{'sliced' if cfg.x264_sliced else 'frame'}-threads, {cfg.scale_flags})")
         pump_lines(proc.stderr, "ffmpeg-push",
                    ignore=("Thread message queue blocking",))
 
@@ -1019,7 +1032,7 @@ def resolve_ytdlp_cmd(cfg):
 def source_filtergraph(cfg, a_idx):
     c = cfg.crop_d
     v = (f"[0:v:0]crop=w={_esc_ff(c['w'])}:h={_esc_ff(c['h'])}:x={_esc_ff(c['x'])}:y={_esc_ff(c['y'])},"
-         f"scale={cfg.iw}:{cfg.ih}:flags=bilinear:in_range=auto:out_range=tv,setsar=1,"
+         f"scale={cfg.iw}:{cfg.ih}:flags=lanczos:in_range=auto:out_range=tv,setsar=1,"
          f"fps={FPS},setpts=PTS-STARTPTS,format=yuv420p[v]")
     a = (f"[{a_idx}:a:0]asetpts=PTS-STARTPTS,aresample={AUDIO_RATE}:async=1:first_pts=0,"
          f"aformat=sample_fmts=s16:channel_layouts=stereo[a]")
@@ -1177,6 +1190,8 @@ class SourceFeeder(threading.Thread):
                     line = raw.decode("utf-8", "replace").rstrip()
                     if "Video codec (c) is not implemented" in line:
                         unsupported_codec.set()
+                    if "deprecated pixel format used" in line:
+                        continue
                     now = int(time.time())
                     if now != window:
                         window, count = now, 0
@@ -1292,7 +1307,7 @@ def run_benchmark(cfg):
         if med is None:
             sys.exit("البنشمارك فشل (مفيش أرقام speed)")
         rows.append((name, med, mn))
-        verdict = ("✔ ممتاز: فيه هامش كفاية لـ Stage A (decode/crop) والبث الحقيقي" if med >= 1.45 else
+        verdict = ("✔ ممتاز: فيه هامش كفاية لـ Stage A (decode/crop) والبث الحقيقي" if med >= 1.40 else
                    "⚠ حدّي: ممكن يتقطع مع h265_origin" if med >= 1.15 else
                    "✘ مش هيلحق real-time")
         log("bench", f"{name}: speed المتوسط = {med:.2f}x (أصغر قيمة {mn:.2f}x) — {verdict}")
