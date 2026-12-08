@@ -50,9 +50,9 @@ NICE = shutil.which("nice")
 # جميع البروفايلات 60 فريم/ثانية دائماً
 PROFILES = {
     #            عرض   ارتفاع  fps  bitrate(kbps)  level
-    "4k60":    {"w": 3840, "h": 2160, "fps": 60, "vb": 38000, "level": "5.2"},
-    "1440p60": {"w": 2560, "h": 1440, "fps": 60, "vb": 20000, "level": "5.1"},
-    "1080p60": {"w": 1920, "h": 1080, "fps": 60, "vb": 10000, "level": "4.2"},
+    "4k60":    {"w": 3840, "h": 2160, "fps": 60, "vb": 25000, "level": "5.2"},
+    "1440p60": {"w": 2560, "h": 1440, "fps": 60, "vb": 16000, "level": "5.1"},
+    "1080p60": {"w": 1920, "h": 1080, "fps": 60, "vb": 9500,  "level": "4.2"},
     "720p60":  {"w": 1280, "h": 720,  "fps": 60, "vb": 5500,  "level": "4.2"},
 }
 PROFILE_ORDER = ["4k60", "1440p60", "1080p60", "720p60"]
@@ -464,6 +464,7 @@ def profile_params(cfg, name):
 
 
 def parse_args():
+    default_ft = str(max(1, min(2, (os.cpu_count() or 4) // 2)))
     ap = argparse.ArgumentParser(description="TikTok LIVE -> RTMP relay (crop + 4K60 + logo)")
     ap.add_argument("--mode", default=env("MODE", "stream"), choices=["stream", "preview", "benchmark"])
     ap.add_argument("--tiktok-username", default=env("TIKTOK_USERNAME"))
@@ -479,19 +480,15 @@ def parse_args():
     ap.add_argument("--logo-margin-pct", type=float, default=float(env("LOGO_MARGIN_PCT", "1.5")))
     ap.add_argument("--intermediate", default=env("INTERMEDIATE", "960x540"))
     ap.add_argument("--preset", default=env("X264_PRESET", "ultrafast"))
-    ap.add_argument("--tune", default=env("X264_TUNE", ""),
-                    help="فاضي افتراضياً: zerolatency بيفرض sliced-threads (أقل كفاءة على الأنوية المتعددة)")
-    ap.add_argument("--x264-sliced", action="store_true", default=env("X264_SLICED", "0") == "1")
+    ap.add_argument("--tune", default=env("X264_TUNE", ""))
+    ap.add_argument("--x264-sliced", action="store_true", default=env("X264_SLICED", "1") == "1")
     ap.add_argument("--x264-threads", type=int, default=int(env("X264_THREADS", "0") or 0))
     ap.add_argument("--x264-extra", default=env("X264_EXTRA"))
-    ap.add_argument("--filter-threads", type=int,
-                    default=int(env("FILTER_THREADS", str(max(1, min(4, os.cpu_count() or 4))))))
-    ap.add_argument("--src-threads", type=int, default=int(env("SRC_THREADS", "2")))
-    ap.add_argument("--push-nice", type=int, default=int(env("PUSH_NICE", "5")),
-                    help="أولوية الـ pusher أقل من المصدر/الصوت: لو المعالج زحمة يتأخر الفيديو الأول مش الصوت")
+    ap.add_argument("--filter-threads", type=int, default=int(env("FILTER_THREADS", default_ft)))
+    ap.add_argument("--src-threads", type=int, default=int(env("SRC_THREADS", "1")))
+    ap.add_argument("--push-nice", type=int, default=int(env("PUSH_NICE", "5")))
     ap.add_argument("--scale-flags", default=env("SCALE_FLAGS", "fast_bilinear"))
-    ap.add_argument("--av-offset-ms", type=int, default=int(env("AV_OFFSET_MS", "0") or 0),
-                    help="إزاحة الصوت بالمللي ثانية (+ لتأخير الصوت، - لتقديم الصوت)")
+    ap.add_argument("--av-offset-ms", type=int, default=int(env("AV_OFFSET_MS", "0") or 0))
     ap.add_argument("--max-runtime-min", type=float, default=float(env("MAX_RUNTIME_MIN", "345")))
     ap.add_argument("--prebuffer-sec", type=float, default=float(env("PREBUFFER_SEC", "1.2")))
     ap.add_argument("--max-buffer-sec", type=float, default=float(env("MAX_BUFFER_SEC", "6.0")))
@@ -506,11 +503,11 @@ def parse_args():
     # Adaptive Downshift (بين بروفايلات 60fps فقط)
     ap.add_argument("--no-adaptive", action="store_true",
                     default=env("ADAPTIVE_DOWNSHIFT", "1").lower() in ("0", "false", "off", "no"))
-    ap.add_argument("--downshift-speed", type=float, default=float(env("DOWNSHIFT_SPEED", "0.96")))
-    ap.add_argument("--downshift-sec", type=float, default=float(env("DOWNSHIFT_SEC", "15")))
-    ap.add_argument("--downshift-grace", type=float, default=float(env("DOWNSHIFT_GRACE_SEC", "12")))
+    ap.add_argument("--downshift-speed", type=float, default=float(env("DOWNSHIFT_SPEED", "0.97")))
+    ap.add_argument("--downshift-sec", type=float, default=float(env("DOWNSHIFT_SEC", "10")))
+    ap.add_argument("--downshift-grace", type=float, default=float(env("DOWNSHIFT_GRACE_SEC", "10")))
     # اختيار البروفايل التلقائي + البنشمارك
-    ap.add_argument("--auto-min-speed", type=float, default=float(env("AUTO_MIN_SPEED", "1.2")))
+    ap.add_argument("--auto-min-speed", type=float, default=float(env("AUTO_MIN_SPEED", "1.45")))
     ap.add_argument("--auto-bench-sec", type=int, default=int(env("AUTO_BENCH_SEC", "8")))
     ap.add_argument("--bench-sec", type=int, default=int(env("BENCH_SEC", "45")))
     a = ap.parse_args()
@@ -569,7 +566,7 @@ def prepare_logo(cfg, P):
 
 def x264_params(cfg):
     p = ["rc-lookahead=0", "sync-lookahead=0", "bframes=0", "scenecut=0", "aq-mode=0",
-         "me=dia", "subme=0", "trellis=0", "mbtree=0", "weightp=0", "ref=1",
+         "me=dia", "subme=0", "trellis=0", "mbtree=0", "weightp=0", "ref=1", "deblock=0:0",
          f"sliced-threads={1 if cfg.x264_sliced else 0}"]
     if cfg.x264_extra:
         p.append(cfg.x264_extra)
@@ -605,7 +602,6 @@ def build_pusher_cmd(cfg, P, vin, ain, out_args, logo_png):
         cmd += ["-threads", str(cfg.x264_threads)]
     cmd += ["-x264-params", x264_params(cfg),
             "-level:v", P["level"], "-pix_fmt", "yuv420p",
-            # cfr + r=60: يضمن إرسال 60.00fps منتظمة ليوتيوب لتفعيل 2160p60 دائماً
             "-fps_mode:v", "cfr", "-r", str(fps),
             "-g", str(fps * 2), "-keyint_min", str(fps * 2), "-sc_threshold", "0", "-bf", "0",
             "-force_key_frames", "expr:gte(t,n_forced*2)",
@@ -646,7 +642,7 @@ class Pusher(threading.Thread):
         self.alock = threading.Lock()
         self.vfd = self.afd = None
         self.vw_started = self.aw_started = None
-        self.gate = threading.Event()   # يتفتح لما أول فريم فيديو يتقبل: ساعتا الصوت والفيديو بيبدأوا معاً
+        self.gate = threading.Event()
         self.restarts = 0
         self.downshifts = 0
         self.v_sent = 0
@@ -724,7 +720,6 @@ class Pusher(threading.Thread):
         ar, aw = os.pipe()
         bigger_pipe(vr, 1 << 20)
         bigger_pipe(aw, 1 << 20)
-        # thread_queue_size=120 (~2s من فريمات 960x540) لمنع سقوط فريمات أثناء مصافحة RTMP الأولى
         vin = ["-thread_queue_size", "120", "-probesize", "32", "-analyzeduration", "0",
                "-f", "rawvideo", "-pix_fmt", "yuv420p", "-video_size", f"{cfg.iw}x{cfg.ih}",
                "-framerate", str(P["fps"]), "-i", f"pipe:{vr}"]
@@ -766,14 +761,17 @@ class Pusher(threading.Thread):
         threading.Thread(target=read_prog, daemon=True).start()
 
         samples = collections.deque()
-        low_since = None
+        slow_debt = 0.0
         warned_floor = False
         self.eff = None
+        last_tick = time.monotonic()
         while proc.poll() is None:
             if self.stop_evt.is_set():
                 terminate_proc(proc)
                 break
             now = time.monotonic()
+            dt_tick = now - last_tick
+            last_tick = now
             for started_at in (self.vw_started, self.aw_started):
                 if started_at is not None and now - started_at > cfg.write_stall:
                     log("push", f"الكتابة متعلقة أكتر من {cfg.write_stall:.0f}s (الوجهة مش بتستقبل) → إعادة تشغيل")
@@ -790,14 +788,15 @@ class Pusher(threading.Thread):
                 dt = samples[-1][0] - samples[0][0]
                 dn = samples[-1][1] - samples[0][1]
                 self.eff = dn / (self.fps * dt)
-                if not cfg.no_adaptive and self.eff < cfg.downshift_speed:
-                    if low_since is None:
-                        low_since = now
-                    elif now - low_since >= cfg.downshift_sec:
+                ff_sp = self.prog.get("speed")
+                cur_sp = min(self.eff, ff_sp) if ff_sp else self.eff
+                if not cfg.no_adaptive and cur_sp < cfg.downshift_speed:
+                    slow_debt += dt_tick
+                    if slow_debt >= cfg.downshift_sec:
                         nxt = DOWNSHIFT.get(self.profile)
                         if nxt:
-                            log("push", f"⚠ eff_speed={self.eff:.2f} < {cfg.downshift_speed} لمدة "
-                                        f"{cfg.downshift_sec:.0f}s متواصلة → تحويل تلقائي إلى {nxt}")
+                            log("push", f"⚠ speed={cur_sp:.2f} < {cfg.downshift_speed} لمدة "
+                                        f"{slow_debt:.0f}s → تحويل تلقائي إلى {nxt}")
                             self.next_profile = nxt
                             terminate_proc(proc)
                             break
@@ -805,7 +804,7 @@ class Pusher(threading.Thread):
                             warned_floor = True
                             log("push", f"⚠ المعالج مش لاحق حتى على أقل بروفايل ({self.profile})")
                 else:
-                    low_since = None
+                    slow_debt = max(0.0, slow_debt - dt_tick * 0.5)
             self.stop_evt.wait(0.5)
 
         rc = proc.poll()
@@ -839,7 +838,7 @@ class Hub:
         self.a_started = False
         self.prebuf = max(SPT * 3, int(cfg.prebuffer_sec * AUDIO_RATE))
         self.lo = max(SPT * 4, int(self.prebuf * 0.4))
-        self.hi = self.prebuf + int(0.6 * AUDIO_RATE)
+        self.hi = self.prebuf + int(1.5 * AUDIO_RATE)
         self.max_samples = max(self.hi + AUDIO_RATE, int(cfg.max_buffer_sec * AUDIO_RATE))
         self.offset_samples = int(round(cfg.av_offset_ms * AUDIO_RATE / 1000.0))
         self.vring = collections.deque(maxlen=int(self.max_samples / SPT) + 2 * FPS)
@@ -1020,7 +1019,7 @@ def resolve_ytdlp_cmd(cfg):
 def source_filtergraph(cfg, a_idx):
     c = cfg.crop_d
     v = (f"[0:v:0]crop=w={_esc_ff(c['w'])}:h={_esc_ff(c['h'])}:x={_esc_ff(c['x'])}:y={_esc_ff(c['y'])},"
-         f"scale={cfg.iw}:{cfg.ih}:flags=bilinear,setsar=1,"
+         f"scale={cfg.iw}:{cfg.ih}:flags=bilinear:in_range=auto:out_range=tv,setsar=1,"
          f"fps={FPS},setpts=PTS-STARTPTS,format=yuv420p[v]")
     a = (f"[{a_idx}:a:0]asetpts=PTS-STARTPTS,aresample={AUDIO_RATE}:async=1:first_pts=0,"
          f"aformat=sample_fmts=s16:channel_layouts=stereo[a]")
@@ -1293,8 +1292,8 @@ def run_benchmark(cfg):
         if med is None:
             sys.exit("البنشمارك فشل (مفيش أرقام speed)")
         rows.append((name, med, mn))
-        verdict = ("✔ ممتاز: فيه هامش كفاية لـ Stage A (decode/crop) والبث الحقيقي" if med >= 1.2 else
-                   "⚠ حدّي: ممكن يتقطع لما المصدر يعمل reconnect" if med >= 1.0 else
+        verdict = ("✔ ممتاز: فيه هامش كفاية لـ Stage A (decode/crop) والبث الحقيقي" if med >= 1.45 else
+                   "⚠ حدّي: ممكن يتقطع مع h265_origin" if med >= 1.15 else
                    "✘ مش هيلحق real-time")
         log("bench", f"{name}: speed المتوسط = {med:.2f}x (أصغر قيمة {mn:.2f}x) — {verdict}")
     ghs = os.environ.get("GITHUB_STEP_SUMMARY")
