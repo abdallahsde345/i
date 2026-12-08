@@ -78,12 +78,12 @@ QUALITY_PRIORITY = (
     "best",
 )
 
-# قص محكم لمربع المتحدث الرئيسي بنسبة 16:9 بدون أي حواف سوداء يميناً أو أسفل
+# قص محكم لمربع المتحدث الرئيسي بنسبة 16:9 بالكامل (من الحافة للحافة شامل شريط المهام السفلي)
 DEFAULT_CROP = {
-    "x": "if(gt(ih,iw),trunc(iw*0.006/2)*2,trunc(iw*0.238/2)*2)",
-    "y": "if(gt(ih,iw),trunc(ih*0.152/2)*2,trunc(ih*0.004/2)*2)",
-    "w": "if(gt(ih,iw),trunc(iw*0.988/2)*2,trunc(ih*0.510*16/9/2)*2)",
-    "h": "if(gt(ih,iw),trunc(iw*0.988*9/16/2)*2,trunc(ih*0.510/2)*2)",
+    "x": "if(gt(ih,iw),0,trunc(iw*0.238/2)*2)",
+    "y": "if(gt(ih,iw),trunc(ih*5/32/2)*2,trunc(ih*0.004/2)*2)",
+    "w": "if(gt(ih,iw),trunc(iw/2)*2,trunc(ih*0.510*16/9/2)*2)",
+    "h": "if(gt(ih,iw),trunc((iw*9/16+1)/2)*2,trunc(ih*0.510/2)*2)",
 }
 
 REDACT = []
