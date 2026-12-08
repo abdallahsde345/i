@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-TikTok LIVE (Landscape / LIVE Studio) -> RTMP restream (4K60 + لوجو + إغلاق تلقائي)
-======================================================================================
-- مصمم للبث العرضي (اللاب / TikTok LIVE Studio) سواء فردي أو جولة (كادرين جنب بعض بالعرض).
-- يجلب البث مباشرة بدون كوكيز تسجيل دخول عبر Streamlink + Webcast Room API + HTML State.
-- يغلق البث وينهى الـ Job تلقائياً بعد انتهاء اللايف على TikTok حتى يُغلق البث على YouTube تلقائياً.
+TikTok LIVE -> RTMP restream (قص كادر الكاميرا العلوي 16:9 + 4K60 + لوجو + إغلاق تلقائي)
+========================================================================================
+- يقص كادر الكاميرا العرضي 16:9 الموجود أعلى البث الطولي 9:16 (بدون المربعات السفلية أو الحواف).
+- لو المصدر عرضي جاهز (16:9) يأخذ الكادر العرضي كاملاً.
+- يبث بدقة 4K60 (3840x2160 @ 60fps) تلقائياً ويجلب البث بدون كوكيز.
 """
 import argparse
 import collections
@@ -68,11 +68,11 @@ QUALITY_PRIORITY = (
     "best",
 )
 
-# للبث العرضي (اللاب / LIVE Studio): يأخذ الكادر العرضي الكامل 16:9 دائماً (سواء فردي أو جولة بكادرين جنب بعض)
-# ولو دخل فريم طولي لأي سبب يقص 16:9 من المنتصف بدون مطّ
+# قص كادر الكاميرا العلوي 16:9 من البث الطولي (y = 4.4% من الارتفاع، عرض كامل iw، ارتفاع iw*9/16)
+# ولو البث عرضي جاهز (iw >= ih) يأخذ الكادر العرضي 16:9 كاملاً من المنتصف
 DEFAULT_CROP = {
     "x": "if(gte(iw,ih),trunc((iw-min(iw,ih*16/9))/2/2)*2,0)",
-    "y": "if(gte(iw,ih),trunc((ih-min(ih,iw*9/16))/2/2)*2,trunc((ih-iw*9/16)/2/2)*2)",
+    "y": "if(gte(iw,ih),trunc((ih-min(ih,iw*9/16))/2/2)*2,trunc(ih*0.044/2)*2)",
     "w": "if(gte(iw,ih),trunc(min(iw,ih*16/9)/2)*2,trunc(iw/2)*2)",
     "h": "if(gte(iw,ih),trunc(min(ih,iw*9/16)/2)*2,trunc((iw*9/16+1)/2)*2)",
 }
@@ -372,12 +372,6 @@ def _find_stream_urls_in_obj(obj):
 
 
 def fetch_tiktok_direct_streams(session, tiktok_url):
-    """
-    يسحب روابط البث المباشر من TikTok بدون كوكيز تسجيل دخول عبر 3 مسارات:
-      1. كوكي ttwid العام من الصفحة الرئيسية.
-      2. Webcast Room API (/api-live/user/room/) عبر www و webcast.
-      3. استخراج JSON المدمج في صفحة /@username/live أو البروفايل.
-    """
     username = _extract_username(tiktok_url)
     if not username:
         return {}
@@ -388,13 +382,9 @@ def fetch_tiktok_direct_streams(session, tiktok_url):
     except Exception:
         pass
 
-    # المسار الأول: Webcast Room API
     for host in ("https://www.tiktok.com", "https://webcast.tiktok.com"):
         try:
-            api_url = (
-                f"{host}/api-live/user/room/?aid=1988&uniqueId={username}"
-                f"&sourceType=54"
-            )
+            api_url = f"{host}/api-live/user/room/?aid=1988&uniqueId={username}&sourceType=54"
             r = session.http.get(api_url, timeout=8)
             if r.status_code == 200 and r.text.strip().startswith("{"):
                 data = r.json()
@@ -407,7 +397,6 @@ def fetch_tiktok_direct_streams(session, tiktok_url):
         except Exception:
             pass
 
-    # المسار الثاني: صفحة /@username/live مباشرة
     try:
         live_page = f"https://www.tiktok.com/@{username}/live"
         r = session.http.get(live_page, timeout=10)
@@ -463,20 +452,20 @@ def profile_params(cfg, name):
 
 
 def parse_args():
-    ap = argparse.ArgumentParser(description="TikTok LIVE (Landscape) -> RTMP relay (4K60 + logo)")
+    ap = argparse.ArgumentParser(description="TikTok LIVE -> RTMP relay (4K60 + crop + logo)")
     ap.add_argument("--mode", default=env("MODE", "stream"), choices=["stream", "preview", "benchmark"])
     ap.add_argument("--tiktok-username", default=env("TIKTOK_USERNAME"))
     ap.add_argument("--tiktok-url", default=env("TIKTOK_URL"))
     ap.add_argument("--rtmp-url", default=env("RTMP_URL", "rtmp://a.rtmp.youtube.com/live2"))
     ap.add_argument("--stream-key", default=env("STREAM_KEY"))
-    ap.add_argument("--profile", default=env("PROFILE", "auto"), choices=["auto"] + PROFILE_ORDER)
+    ap.add_argument("--profile", default=env("PROFILE", "4k60"), choices=["auto"] + PROFILE_ORDER)
     ap.add_argument("--quality", default=env("QUALITY", "auto"))
     ap.add_argument("--bitrate-k", type=int, default=int(env("VIDEO_BITRATE_K", "0") or 0))
     ap.add_argument("--crop", default=env("CROP"))
     ap.add_argument("--logo", default=env("LOGO_PATH", "assets/logo.png"))
     ap.add_argument("--logo-pct", type=float, default=float(env("LOGO_WIDTH_PCT", "12")))
     ap.add_argument("--logo-margin-pct", type=float, default=float(env("LOGO_MARGIN_PCT", "1.5")))
-    ap.add_argument("--intermediate", default=env("INTERMEDIATE", "960x540"))
+    ap.add_argument("--intermediate", default=env("INTERMEDIATE", "1280x720"))
     ap.add_argument("--preset", default=env("X264_PRESET", "ultrafast"))
     ap.add_argument("--tune", default=env("X264_TUNE", ""))
     ap.add_argument("--x264-sliced", action="store_true", default=env("X264_SLICED", "0") == "1")
@@ -486,7 +475,7 @@ def parse_args():
                     default=int(env("FILTER_THREADS", str(max(1, min(4, os.cpu_count() or 4))))))
     ap.add_argument("--src-threads", type=int, default=int(env("SRC_THREADS", "2")))
     ap.add_argument("--push-nice", type=int, default=int(env("PUSH_NICE", "5")))
-    ap.add_argument("--scale-flags", default=env("SCALE_FLAGS", "fast_bilinear"))
+    ap.add_argument("--scale-flags", default=env("SCALE_FLAGS", "bicubic"))
     ap.add_argument("--av-offset-ms", type=int, default=int(env("AV_OFFSET_MS", "0") or 0))
     ap.add_argument("--max-runtime-min", type=float, default=float(env("MAX_RUNTIME_MIN", "345")))
     ap.add_argument("--prebuffer-sec", type=float, default=float(env("PREBUFFER_SEC", "1.2")))
@@ -494,7 +483,6 @@ def parse_args():
     ap.add_argument("--stall-timeout", type=float, default=float(env("STALL_TIMEOUT", "10")))
     ap.add_argument("--start-timeout", type=float, default=float(env("START_TIMEOUT", "45")))
     ap.add_argument("--write-stall", type=float, default=float(env("WRITE_STALL_SEC", "20")))
-    # إغلاق تلقائي بعد انتهاء اللايف بـ 2 دقيقة افتراضياً حتى يغلق يوتيوب البث تلقائياً
     ap.add_argument("--offline-exit-min", type=float, default=float(env("OFFLINE_EXIT_MIN", "2")))
     ap.add_argument("--no-wait-source", action="store_true", default=env("WAIT_FOR_SOURCE", "1") == "0")
     ap.add_argument("--no-ytdlp-fallback", action="store_true", default=env("YTDLP_FALLBACK", "1") == "0")
@@ -516,7 +504,7 @@ def parse_args():
         a.iw, a.ih = [int(v) for v in a.intermediate.lower().split("x")]
         assert a.iw % 2 == 0 and a.ih % 2 == 0
     except Exception:
-        sys.exit("INTERMEDIATE لازم يكون بالشكل 960x540 (أرقام زوجية)")
+        sys.exit("INTERMEDIATE لازم يكون بالشكل 1280x720 (أرقام زوجية)")
     a.vsize = a.iw * a.ih * 3 // 2
 
     crop = dict(DEFAULT_CROP)
@@ -811,7 +799,7 @@ class Pusher(threading.Thread):
         log("push", f"ffmpeg خرج بكود {rc}")
 
 
-# ───────────────────────────── الـ Hub: الصوت = ساعة المزامنة، الفيديو يتبعه ─────────────────────────────
+# ───────────────────────────── الـ Hub ─────────────────────────────
 class Hub:
     def __init__(self, cfg):
         self.lock = threading.Lock()
@@ -1013,7 +1001,7 @@ def resolve_ytdlp_cmd(cfg):
 def source_filtergraph(cfg, a_idx):
     c = cfg.crop_d
     v = (f"[0:v:0]crop=w={_esc_ff(c['w'])}:h={_esc_ff(c['h'])}:x={_esc_ff(c['x'])}:y={_esc_ff(c['y'])},"
-         f"scale={cfg.iw}:{cfg.ih}:flags=bilinear,setsar=1,"
+         f"scale={cfg.iw}:{cfg.ih}:flags=lanczos,setsar=1,"
          f"fps={FPS},setpts=PTS-STARTPTS,format=yuv420p[v]")
     a = (f"[{a_idx}:a:0]asetpts=PTS-STARTPTS,aresample={AUDIO_RATE}:async=1:first_pts=0,"
          f"aformat=sample_fmts=s16:channel_layouts=stereo[a]")
@@ -1275,7 +1263,7 @@ def auto_select_profile(cfg):
 
 def run_benchmark(cfg):
     names = PROFILE_ORDER if cfg.profile == "auto" else [cfg.profile]
-    log("bench", f"اختبار {cfg.bench_sec}s لكل بروفايل 60fps (من غير -re) — x264 "
+    log("bench", f"اختبار {cfg.bench_sec}s لكل بروفايل 60fps — x264 "
                  f"{'sliced' if cfg.x264_sliced else 'frame'}-threads، filter_threads={cfg.filter_threads}")
     rows = []
     for name in names:
@@ -1320,7 +1308,7 @@ def run_stream(cfg):
     video_w = VideoWriter(hub, push, stop)
     t_start = time.monotonic()
     deadline = t_start + cfg.max_runtime_min * 60
-    log("main", f"بدء — profile={push.profile} (60fps ثابت) crop={cfg.crop_d} intermediate={cfg.iw}x{cfg.ih} "
+    log("main", f"بدء — profile={push.profile} (3840x2160 60fps) crop={cfg.crop_d} intermediate={cfg.iw}x{cfg.ih} "
                 f"adaptive={'off' if cfg.no_adaptive else 'on'} offline_exit={cfg.offline_exit_min}m")
     src.start()
 
