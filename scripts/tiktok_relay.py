@@ -47,11 +47,14 @@ FFMPEG = os.environ.get("FFMPEG", "ffmpeg")
 FFPROBE = os.environ.get("FFPROBE", "ffprobe")
 NICE = shutil.which("nice")
 
+# نسبة minrate من vb (لمنع هبوط البت ريت في المشاهد النصية الثابتة)
+MINRATE_PCT = 0.92
+
 # جميع البروفايلات 60 فريم/ثانية دائماً
 PROFILES = {
     #            عرض   ارتفاع  fps  bitrate(kbps)  level
-    "4k60":    {"w": 3840, "h": 2160, "fps": 60, "vb": 28000, "level": "5.2"},
-    "1440p60": {"w": 2560, "h": 1440, "fps": 60, "vb": 18000, "level": "5.1"},
+    "4k60":    {"w": 3840, "h": 2160, "fps": 60, "vb": 30000, "level": "5.2"},
+    "1440p60": {"w": 2560, "h": 1440, "fps": 60, "vb": 22000, "level": "5.1"},
     "1080p60": {"w": 1920, "h": 1080, "fps": 60, "vb": 10000, "level": "4.2"},
     "720p60":  {"w": 1280, "h": 720,  "fps": 60, "vb": 6000,  "level": "4.2"},
 }
@@ -62,6 +65,7 @@ DOWNSHIFT = {"4k60": "1440p60", "1440p60": "1080p60", "1080p60": "720p60"}
 QUALITY_PRIORITY = (
     "h265_origin",
     "h265_uhd_60",
+    "h264_origin",
     "h264_uhd",
     "h265_hd_60",
     "h265_hd",
@@ -479,7 +483,7 @@ def parse_args():
     ap.add_argument("--logo-pct", type=float, default=float(env("LOGO_WIDTH_PCT", "12")))
     ap.add_argument("--logo-margin-pct", type=float, default=float(env("LOGO_MARGIN_PCT", "1.5")))
     ap.add_argument("--intermediate", default=env("INTERMEDIATE", "1600x900"))
-    ap.add_argument("--preset", default=env("X264_PRESET", "ultrafast"))
+    ap.add_argument("--preset", default=env("X264_PRESET", "superfast"))
     ap.add_argument("--tune", default=env("X264_TUNE", ""))
     ap.add_argument("--x264-sliced", action="store_true",
                     default=env("X264_SLICED", "1").lower() not in ("0", "false", "no"))
@@ -508,7 +512,7 @@ def parse_args():
     ap.add_argument("--downshift-sec", type=float, default=float(env("DOWNSHIFT_SEC", "10")))
     ap.add_argument("--downshift-grace", type=float, default=float(env("DOWNSHIFT_GRACE_SEC", "10")))
     # اختيار البروفايل التلقائي + البنشمارك
-    ap.add_argument("--auto-min-speed", type=float, default=float(env("AUTO_MIN_SPEED", "1.40")))
+    ap.add_argument("--auto-min-speed", type=float, default=float(env("AUTO_MIN_SPEED", "1.35")))
     ap.add_argument("--auto-bench-sec", type=int, default=int(env("AUTO_BENCH_SEC", "8")))
     ap.add_argument("--bench-sec", type=int, default=int(env("BENCH_SEC", "45")))
     a = ap.parse_args()
@@ -566,15 +570,18 @@ def prepare_logo(cfg, P):
 
 
 def x264_params(cfg):
+    # ملاحظة: الفاصلة "," داخل psy-rd و deblock مقصودة — النقطتان ":" هما فاصل الخيارات في -x264-params
     p = [
         "rc-lookahead=0",
         "sync-lookahead=0",
         "bframes=0",
         "scenecut=0",
-        "aq-mode=1",
-        "aq-strength=1.15",
+        "aq-mode=2",
+        "aq-strength=1.2",
         "me=hex",
-        "subme=2",
+        "subme=4",
+        "psy-rd=1.0,0.15",
+        "deblock=-1,-1",
         "trellis=0",
         "mbtree=0",
         "weightp=0",
@@ -588,7 +595,7 @@ def x264_params(cfg):
 
 def build_pusher_cmd(cfg, P, vin, ain, out_args, logo_png):
     W, H, vb, fps = P["w"], P["h"], P["vb"], P["fps"]
-    min_vb = int(vb * 0.85)
+    min_vb = int(vb * MINRATE_PCT)
     max_vb = int(vb * 1.15)
     margin = int(round(W * cfg.logo_margin_pct / 100.0))
     ft = str(cfg.filter_threads)
@@ -597,7 +604,8 @@ def build_pusher_cmd(cfg, P, vin, ain, out_args, logo_png):
            "-filter_threads", ft, "-filter_complex_threads", ft,
            "-sws_flags", cfg.scale_flags]
     cmd += vin + ain
-    scale = f"setpts=PTS-STARTPTS,scale={W}:{H}:flags={cfg.scale_flags},setsar=1"
+    scale = (f"setpts=PTS-STARTPTS,"
+             f"scale={W}:{H}:flags={cfg.scale_flags}:in_range=auto:out_range=tv,setsar=1")
     if logo_png:
         cmd += ["-i", logo_png]
         fg = (f"[0:v]{scale}[bg];"
@@ -615,6 +623,7 @@ def build_pusher_cmd(cfg, P, vin, ain, out_args, logo_png):
         cmd += ["-threads", str(cfg.x264_threads)]
     cmd += ["-x264-params", x264_params(cfg),
             "-level:v", P["level"], "-pix_fmt", "yuv420p",
+            "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
             "-fps_mode:v", "cfr", "-r", str(fps),
             "-g", str(fps * 2), "-keyint_min", str(fps * 2), "-sc_threshold", "0", "-bf", "0",
             "-force_key_frames", "expr:gte(t,n_forced*2)",
